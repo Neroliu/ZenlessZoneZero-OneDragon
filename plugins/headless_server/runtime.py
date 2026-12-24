@@ -195,6 +195,10 @@ class HeadlessRuntime:
         cur["elapsed_seconds"] = elapsed
         cur["running"] = cur["status"] in ("queued", "running")
         cur["last_error"] = cur.get("error") or ""
+        qstatus = self.cloud_client.get_queue_status()
+        cur["queuing"] = bool(qstatus)
+        cur["queue_status"] = qstatus
+        cur["queue_message"] = self.cloud_client.format_queue_message() if qstatus else ""
         return cur
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:

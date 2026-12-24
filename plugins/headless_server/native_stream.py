@@ -56,6 +56,37 @@ DEFAULT_NAP_BIT_RATE = 5120000
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def _pick_non_negative_int(*values: Any) -> int | None:
+    for val in values:
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            if val >= 0:
+                return val
+            continue
+        if isinstance(val, float):
+            if val >= 0:
+                return int(round(val))
+            continue
+        s = str(val).strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _format_duration_zh(seconds: int | float | None) -> str:
+    if seconds is None:
+        return ""
+    sec = max(0, int(round(float(seconds))))
+    if sec < 60:
+        return f"{sec}秒"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}分{rem}秒" if rem else f"{mins}分钟"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}小时{mins}分" if mins else f"{hours}小时"
+
+
 def sign_mihoyo_hmac(fields: dict[str, Any], app_key: str) -> str:
     msg = "&".join(f"{k}={fields[k]}" for k in sorted(fields.keys())).encode("utf-8")
     return hmac.new(app_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
@@ -546,6 +577,10 @@ class ZzzNativeCloudClient:
         self._last_error: str = ""
         self._last_quota: dict[str, Any] = {}
         self._last_queue_info: dict[str, Any] = {}
+        self._queue_started_at: float = 0.0
+        self._queue_type: str = ""
+        self._queue_max_time: int = 0
+        self._queue_node_name: str = ""
 
     def update_runtime_config(
         self,
@@ -1140,21 +1175,36 @@ class ZzzNativeCloudClient:
             ticket = str(ddata.get("ticket") or qinfo.get("ticket") or "")
             if not ticket:
                 raise RuntimeError(f"paasDispatch 排队但未返回 ticket: {ddata}")
+            eff_timeout = self.max_queue_time if max_queue_time is None else max(0, int(max_queue_time))
+            q_type_actual = str(qinfo.get("queue_type") or queue_type or "").strip()
             with self._lock:
                 self._state = "queuing"
                 self._active_ticket = ticket
                 self._active_headers = headers
+                self._queue_started_at = time.monotonic()
+                self._queue_type = q_type_actual
+                self._queue_max_time = eff_timeout
+                self._queue_node_name = str(qinfo.get("node_name") or "").strip()
                 self._last_queue_info = dict(qinfo)
+            queue_succeeded = False
             try:
                 finish_result = self._poll_dispatch_queue(
                     headers,
                     ticket,
                     stop_event=stop_event,
-                    max_queue_time=max_queue_time,
+                    max_queue_time=eff_timeout,
                 )
+                queue_succeeded = True
             finally:
                 with self._lock:
                     self._active_ticket = ""
+                    self._queue_started_at = 0.0
+                    self._queue_type = ""
+                    self._queue_max_time = 0
+                    self._queue_node_name = ""
+                    self._last_queue_info = {}
+                    if self._state == "queuing":
+                        self._state = "connecting" if queue_succeeded else "idle"
 
         raw_sdk_param = str(finish_result.get("sdk_param") or "")
         if not raw_sdk_param:
@@ -1260,6 +1310,11 @@ class ZzzNativeCloudClient:
             ts = str(tdata.get("ticket_status") or "").upper()
             with self._lock:
                 self._last_queue_info = dict(tdata)
+                nested_q = tdata.get("queue_info") if isinstance(tdata.get("queue_info"), dict) else {}
+                if nested_q.get("node_name"):
+                    self._queue_node_name = str(nested_q.get("node_name")).strip()
+                if nested_q.get("queue_type"):
+                    self._queue_type = str(nested_q.get("queue_type")).strip()
             if ts == "SUCCESS":
                 a_sp = {"biz_key": NAP_GAME_BIZ, "ticket": ticket}
                 self._cg_api(
@@ -1274,17 +1329,30 @@ class ZzzNativeCloudClient:
             now_ts = time.monotonic()
             if (now_ts - last_log_ts) >= 15.0:
                 last_log_ts = now_ts
-                qinfo = tdata.get("queue_info") or {}
+                qs = self.get_queue_status()
+                pos_str = str(qs["position"]) if qs.get("position") is not None else "?"
+                tot_str = str(qs["total"]) if qs.get("total") is not None else "?"
+                branch_str = str(qs["branch_queue_len"]) if qs.get("branch_queue_len") is not None else "?"
+                if qs.get("wait_minutes") is not None:
+                    wait_str = f"{qs['wait_minutes']}m"
+                elif qs.get("wait_seconds") is not None:
+                    wait_str = f"{qs['wait_seconds']}s"
+                else:
+                    wait_str = "?"
                 logger.info(
-                    "Cloud ZZZ 排队中 status=%s rank=%s/%s wait=%ss elapsed=%ds/%s",
+                    "Cloud ZZZ 排队中 status=%s rank=%s/%s branch=%s wait=%s elapsed=%ds/%s",
                     ts or "QUEUED",
-                    qinfo.get("queue_pos", qinfo.get("rank", "?")),
-                    qinfo.get("queue_len", "?"),
-                    qinfo.get("wait_time", "?"),
+                    pos_str,
+                    tot_str,
+                    branch_str,
+                    wait_str,
                     int(now_ts - start_ts),
                     f"{eff_timeout}s" if eff_timeout > 0 else "unlimited",
                 )
-            time.sleep(2.5)
+            if stop_event is not None:
+                stop_event.wait(2.5)
+            else:
+                time.sleep(2.5)
 
         self._leave_queue(headers, ticket)
         raise RuntimeError(f"云·绝区零排队超时 ({eff_timeout}s)")
@@ -1310,6 +1378,11 @@ class ZzzNativeCloudClient:
             headers = dict(self._active_headers)
             self._active_session_id = ""
             self._active_ticket = ""
+            self._queue_started_at = 0.0
+            self._queue_type = ""
+            self._queue_max_time = 0
+            self._queue_node_name = ""
+            self._last_queue_info = {}
             self._state = "idle"
         if ticket and headers:
             self._leave_queue(headers, ticket)
@@ -1318,6 +1391,119 @@ class ZzzNativeCloudClient:
                 self._sidecar().delete_session(sid)
             except Exception as exc:
                 logger.debug("delete_session(%s) failed: %s", sid, exc)
+
+    def get_queue_status(self) -> dict[str, Any]:
+        with self._lock:
+            if self._state != "queuing":
+                return {}
+            raw = dict(self._last_queue_info)
+            started_at = self._queue_started_at
+            qtype = self._queue_type
+            max_q_time = self._queue_max_time
+            node_name = self._queue_node_name
+
+        qinfo = raw.get("queue_info") if isinstance(raw.get("queue_info"), dict) else raw
+        position = _pick_non_negative_int(
+            qinfo.get("queue_rank"),
+            qinfo.get("queue_pos"),
+            qinfo.get("rank"),
+            qinfo.get("position"),
+            qinfo.get("queue_position"),
+            raw.get("queue_rank"),
+            raw.get("queue_pos"),
+            raw.get("rank"),
+            raw.get("position"),
+        )
+        total = _pick_non_negative_int(
+            qinfo.get("queue_length"),
+            qinfo.get("queue_len"),
+            qinfo.get("total"),
+            qinfo.get("queue_total"),
+            raw.get("queue_length"),
+            raw.get("queue_len"),
+            raw.get("total"),
+        )
+        branch_len = _pick_non_negative_int(
+            qinfo.get("branch_queue_len"),
+            raw.get("branch_queue_len"),
+        )
+        if (total is None or total <= 0) and branch_len is not None and branch_len > 0:
+            total = branch_len
+
+        wait_minutes = _pick_non_negative_int(
+            qinfo.get("waiting_time_min"),
+            raw.get("waiting_time_min"),
+        )
+        wait_seconds = _pick_non_negative_int(
+            qinfo.get("wait_time"),
+            qinfo.get("estimated_wait_time"),
+            qinfo.get("wait_seconds"),
+            raw.get("wait_time"),
+            raw.get("estimated_wait_time"),
+            raw.get("wait_seconds"),
+        )
+        if wait_seconds is None and wait_minutes is not None:
+            wait_seconds = wait_minutes * 60
+
+        resolved_node = str(qinfo.get("node_name") or raw.get("node_name") or node_name or "").strip()
+        resolved_qtype = str(qinfo.get("queue_type") or raw.get("queue_type") or qtype or "").strip()
+        qtype_label = "钱包优先队列" if resolved_qtype == "coin" else "免费队列"
+        elapsed_seconds = max(0, int(time.monotonic() - started_at)) if started_at > 0 else 0
+        ticket_status = str(raw.get("ticket_status") or "QUEUEING").strip().upper()
+
+        return {
+            "queuing": True,
+            "ticket_status": ticket_status,
+            "queue_type": resolved_qtype,
+            "queue_type_label": qtype_label,
+            "node_name": resolved_node,
+            "position": position,
+            "total": total,
+            "branch_queue_len": branch_len,
+            "wait_minutes": wait_minutes,
+            "wait_seconds": wait_seconds,
+            "elapsed_seconds": elapsed_seconds,
+            "max_queue_time": int(max_q_time),
+        }
+
+    def format_queue_message(self) -> str:
+        qs = self.get_queue_status()
+        if not qs:
+            return ""
+        qlabel = str(qs.get("queue_type_label") or "免费队列")
+        node_part = f" · 节点 {qs['node_name']}" if qs.get("node_name") else ""
+        lines = [f"⏳ [绝区零] 正在云端排队中（{qlabel}{node_part}），暂未进入游戏画面"]
+
+        pos = qs.get("position")
+        total = qs.get("total")
+        branch_len = qs.get("branch_queue_len")
+        pos_parts: list[str] = []
+        if pos is not None and total is not None and total > 0:
+            pos_parts.append(f"当前排位：第 {pos} 位 / 共 {total} 人")
+        elif pos is not None:
+            pos_parts.append(f"当前排位：第 {pos} 位")
+        elif total is not None and total > 0:
+            pos_parts.append(f"当前队列人数：{total} 人")
+        if branch_len is not None and branch_len > 0 and branch_len != total:
+            pos_parts.append(f"总队列：{branch_len} 人")
+        if pos_parts:
+            lines.append(" | ".join(pos_parts))
+
+        time_parts: list[str] = []
+        wait_min = qs.get("wait_minutes")
+        wait_sec = qs.get("wait_seconds")
+        if wait_min is not None:
+            time_parts.append("预计等待：约 <1 分钟" if wait_min <= 0 else f"预计等待：约 {wait_min} 分钟")
+        elif wait_sec is not None and wait_sec > 0:
+            time_parts.append(f"预计等待：约 {_format_duration_zh(wait_sec)}")
+        elapsed = int(qs.get("elapsed_seconds") or 0)
+        time_parts.append(f"已等待：{_format_duration_zh(elapsed)}")
+        max_q = int(qs.get("max_queue_time") or 0)
+        if max_q > 0:
+            time_parts.append(f"超时上限：{_format_duration_zh(max_q)}")
+        if time_parts:
+            lines.append(" | ".join(time_parts))
+        return "\n".join(lines)
 
     def is_stream_active(self) -> bool:
         with self._lock:
@@ -1369,8 +1555,11 @@ class ZzzNativeCloudClient:
             except Exception as exc:
                 err = str(exc)
 
-        if not quota and logged_in and creds is not None:
+        if not quota and st != "queuing" and logged_in and creds is not None:
             quota = self.fetch_wallet_quota(tag, creds=creds)
+
+        queue_status = self.get_queue_status()
+        queue_message = self.format_queue_message() if queue_status else ""
 
         return {
             "transport_mode": "native",
@@ -1378,11 +1567,14 @@ class ZzzNativeCloudClient:
             "logged_in": logged_in,
             "aid": creds.aid if creds else "",
             "state": st,
+            "queuing": bool(queue_status),
             "connected": bool(sid and str(sidecar_status.get("state") or "").lower() == "streaming"),
             "session_id": sid,
             "sidecar": sidecar_status,
             "cloud_quota": quota,
             "queue_info": qinfo,
+            "queue_status": queue_status,
+            "queue_message": queue_message,
             "last_error": err,
         }
 

@@ -383,6 +383,26 @@ class HeadlessApiService:
         width: int | None = None,
     ) -> tuple[int, bytes, str]:
         if not self.runtime.cloud_client.is_stream_active():
+            qstatus = self.runtime.cloud_client.get_queue_status()
+            if qstatus:
+                qmsg = self.runtime.cloud_client.format_queue_message()
+                return (
+                    404,
+                    json.dumps(
+                        envelope(
+                            False,
+                            qmsg or "云·绝区零正在排队中",
+                            {
+                                "state": "queuing",
+                                "queuing": True,
+                                "queue_status": qstatus,
+                                "queue_message": qmsg,
+                            },
+                        ),
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    "application/json",
+                )
             return (
                 404,
                 json.dumps(envelope(False, "云·绝区零尚未启动推流"), ensure_ascii=False).encode("utf-8"),

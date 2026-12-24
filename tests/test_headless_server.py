@@ -619,3 +619,101 @@ def test_cloudgameuid_login_session_handshake(tmp_path: Path) -> None:
         assert st == 200
         assert body["data"]["purpose"] == "login"
 
+
+def test_queue_status_and_screenshot_notice_while_queuing(tmp_path: Path) -> None:
+    """While Cloud ZZZ is queuing in paasDispatch, cloudgame/status, task/status and screenshot expose queue details."""
+    import json as _json
+    import time as _time
+
+    from plugins.headless_server.runtime import HeadlessRuntime
+    from plugins.headless_server.server import HeadlessApiService
+
+    rt = HeadlessRuntime(
+        repo_root=tmp_path,
+        data_dir=tmp_path / "userdata",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    svc = HeadlessApiService(rt, access_token="tok-q")
+    hdr = "Bearer tok-q"
+    cc = rt.cloud_client
+
+    # 1. Simulate entering paasDispatch QUEUED (flat queue_info with real miHoYo keys)
+    with cc._lock:
+        cc._state = "queuing"
+        cc._queue_started_at = _time.monotonic() - 95
+        cc._queue_type = ""
+        cc._queue_max_time = 2400
+        cc._queue_node_name = "华南节点"
+        cc._last_queue_info = {
+            "queue_rank": 128,
+            "queue_length": 220,
+            "branch_queue_len": 410,
+            "waiting_time_min": 8,
+            "node_name": "华南节点",
+        }
+
+    qs = cc.get_queue_status()
+    assert qs["queuing"] is True
+    assert qs["queue_type_label"] == "免费队列"
+    assert qs["node_name"] == "华南节点"
+    assert qs["position"] == 128
+    assert qs["total"] == 220
+    assert qs["branch_queue_len"] == 410
+    assert qs["wait_minutes"] == 8
+    assert qs["elapsed_seconds"] >= 90
+    assert qs["max_queue_time"] == 2400
+
+    msg = cc.format_queue_message()
+    assert "免费队列" in msg
+    assert "华南节点" in msg
+    assert "第 128 位 / 共 220 人" in msg
+    assert "总队列：410 人" in msg
+    assert "预计等待：约 8 分钟" in msg
+    assert "超时上限：40分钟" in msg
+
+    # 2. Simulate getDispatchTicketInfo update (nested queue_info, wallet priority queue)
+    with cc._lock:
+        cc._queue_type = "coin"
+        cc._last_queue_info = {
+            "ticket_status": "QUEUEING",
+            "queue_info": {
+                "queue_rank": 3,
+                "queue_length": 15,
+                "branch_queue_len": 15,
+                "waiting_time_min": 0,
+            },
+        }
+
+    with mock.patch.object(cc, "fetch_wallet_quota", side_effect=AssertionError("must not block status on wallet HTTP")):
+        st, body = svc.handle_json("GET", "/api/cloudgame/status", auth_header=hdr)
+    assert st == 200
+    assert body["data"]["state"] == "queuing"
+    assert body["data"]["queuing"] is True
+    assert body["data"]["queue_status"]["queue_type_label"] == "钱包优先队列"
+    assert body["data"]["queue_status"]["position"] == 3
+    assert body["data"]["queue_status"]["total"] == 15
+    assert "钱包优先队列" in body["data"]["queue_message"]
+    assert "第 3 位 / 共 15 人" in body["data"]["queue_message"]
+    assert "约 <1 分钟" in body["data"]["queue_message"]
+
+    # 3. GET /api/task/status and screenshot endpoint also surface queue details
+    st_t, body_t = svc.handle_json("GET", "/api/task/status", auth_header=hdr)
+    assert st_t == 200
+    assert body_t["data"]["queuing"] is True
+    assert "第 3 位 / 共 15 人" in body_t["data"]["queue_message"]
+
+    code_ss, raw_ss, ctype_ss = svc.get_screenshot_bytes()
+    assert code_ss == 404
+    assert ctype_ss == "application/json"
+    parsed_ss = _json.loads(raw_ss.decode("utf-8"))
+    assert parsed_ss["success"] is False
+    assert parsed_ss["data"]["state"] == "queuing"
+    assert "第 3 位 / 共 15 人" in parsed_ss["message"]
+
+    # 4. stop_stream resets queue state cleanly
+    cc.stop_stream()
+    assert cc.get_queue_status() == {}
+    assert cc.format_queue_message() == ""
+
+
