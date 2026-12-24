@@ -325,8 +325,8 @@
           </select>
         </div>
         <div class="cfg-row">
-          <label>最大排队等待时长（秒）<small>超过该时间将自动退队避免长时间阻塞</small></label>
-          <input id="setMaxQueue" type="number" min="15" max="1800" value="120" style="width:120px" />
+          <label>最大排队等待时长（秒）<small>默认 1800 秒（30 分钟），填 0 表示不限时；接入 CloudGameManager/CloudGameUID 时会自动跟随后台设置的任务超时</small></label>
+          <input id="setMaxQueue" type="number" min="0" max="7200" value="1800" style="width:120px" />
         </div>
         <div class="cfg-row">
           <label>排队时自动使用付费/邦邦点通道<small>仅在免费队列拥挤且账户存在邦邦点或畅玩卡时生效</small></label>
@@ -629,7 +629,7 @@
         document.getElementById('setAppVersion').value = c.app_version || '3.4.0';
         document.getElementById('setSdkVersion').value = c.sdk_version || '6.3.0.25';
         document.getElementById('setFps').value = String(c.fps || 60);
-        document.getElementById('setMaxQueue').value = String(c.max_queue_time || 120);
+        document.getElementById('setMaxQueue').value = String(c.max_queue_time ?? 1800);
         document.getElementById('setPaidTime').checked = Boolean(c.use_paid_time);
       } catch (_) {}
     }
@@ -644,7 +644,7 @@
               app_version: document.getElementById('setAppVersion').value.trim() || '3.4.0',
               sdk_version: document.getElementById('setSdkVersion').value.trim() || '6.3.0.25',
               fps: parseInt(document.getElementById('setFps').value, 10) || 60,
-              max_queue_time: parseInt(document.getElementById('setMaxQueue').value, 10) || 120,
+              max_queue_time: Math.max(0, parseInt(document.getElementById('setMaxQueue').value, 10) || 0),
               use_paid_time: document.getElementById('setPaidTime').checked,
             }
           })

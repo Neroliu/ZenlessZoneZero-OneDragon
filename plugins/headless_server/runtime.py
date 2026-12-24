@@ -108,7 +108,7 @@ class HeadlessRuntime:
             bit_rate=int(cloud_cfg.get("bit_rate") or 5120000),
             resolution=str(cloud_cfg.get("resolution") or "1920x1080"),
             use_paid_time=bool(cloud_cfg.get("use_paid_time", False)),
-            max_queue_time=int(cloud_cfg.get("max_queue_time") or 120),
+            max_queue_time=int(cloud_cfg.get("max_queue_time") if cloud_cfg.get("max_queue_time") is not None else 1800),
         )
 
         self.log_handler = LogRingHandler(maxlen=1000)
@@ -152,7 +152,7 @@ class HeadlessRuntime:
             bit_rate=int(cfg.get("bit_rate") or 5120000),
             resolution=str(cfg.get("resolution") or "1920x1080"),
             use_paid_time=bool(cfg.get("use_paid_time", False)),
-            max_queue_time=int(cfg.get("max_queue_time") or 120),
+            max_queue_time=int(cfg.get("max_queue_time") if cfg.get("max_queue_time") is not None else 1800),
         )
 
     def get_app_version(self) -> str:
@@ -218,6 +218,7 @@ class HeadlessRuntime:
         account_tag: str = "default",
         exit_browser_after: bool = True,
         notify: bool = False,
+        max_queue_time: int | None = None,
     ) -> dict[str, Any]:
         self.sync_cloud_settings()
         resolved = [self.task_catalog.resolve_task_id(t) for t in tasks]
@@ -253,7 +254,7 @@ class HeadlessRuntime:
             }
             th = threading.Thread(
                 target=self._run_worker,
-                args=(run_id, resolved, tag, bool(exit_browser_after)),
+                args=(run_id, resolved, tag, bool(exit_browser_after), max_queue_time),
                 name=f"zzz-runner-{run_id}",
                 daemon=True,
             )
@@ -308,15 +309,27 @@ class HeadlessRuntime:
         tasks: list[str],
         account_tag: str,
         exit_after: bool,
+        max_queue_time: int | None = None,
     ) -> None:
         final_status = "completed"
         final_err = ""
         ctx = None
         try:
             logger.info("[ZZZ:%s] 开始执行任务 %s (账号=%s)", run_id, tasks, account_tag)
-            start_info = self.cloud_client.start_stream(account_tag, stop_event=self._stop_event)
+
+            def _on_quota(q: dict[str, Any]) -> None:
+                if q:
+                    with self._task_lock:
+                        self._current_run["cloud_quota"] = dict(q)
+
+            start_info = self.cloud_client.start_stream(
+                account_tag,
+                stop_event=self._stop_event,
+                max_queue_time=max_queue_time,
+                on_quota=_on_quota,
+            )
             with self._task_lock:
-                self._current_run["cloud_quota"] = dict(start_info.get("cloud_quota") or {})
+                self._current_run["cloud_quota"] = dict(start_info.get("cloud_quota") or self._current_run.get("cloud_quota") or {})
 
             if tasks == ["game"]:
                 logger.info("[ZZZ:%s] 云·绝区零已就绪（仅启动模式）", run_id)

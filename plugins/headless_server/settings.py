@@ -59,7 +59,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "bit_rate": 5120000,
         "resolution": "1920x1080",
         "use_paid_time": False,
-        "max_queue_time": 120,
+        "max_queue_time": 1800,
         "login_timeout": 20,
     },
     "scheduler": {
@@ -140,7 +140,7 @@ class PluginSettingsStore:
         if os.environ.get("ZZZ_USE_PAID_TIME") is not None:
             cloud["use_paid_time"] = _env_bool("ZZZ_USE_PAID_TIME", False)
         if os.environ.get("ZZZ_MAX_QUEUE_TIME") is not None:
-            cloud["max_queue_time"] = _env_int("ZZZ_MAX_QUEUE_TIME", 120)
+            cloud["max_queue_time"] = _env_int("ZZZ_MAX_QUEUE_TIME", 1800)
         if os.environ.get("ZZZ_FPS") is not None:
             cloud["fps"] = _env_int("ZZZ_FPS", 60)
 

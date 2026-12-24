@@ -253,11 +253,20 @@ def parse_wallet_to_cloud_quota(wallet_data: dict[str, Any]) -> dict[str, Any]:
     summary_parts = [f"免费 {free_min} 分钟"]
     if paid_min > 0:
         summary_parts.append(f"邦邦点 {paid_min} 分钟")
+    remaining_text = " + ".join(summary_parts)
     if has_play_card:
         summary_parts.append("畅玩卡有效")
+    pass_days_left = (play_card_sec // 86400) if play_card_sec > 0 else None
+    pass_expire_text = str(play_card.get("short_msg") or "").strip()
 
     return {
         "checked": True,
+        "has_pass": has_play_card,
+        "pass_name": "畅玩卡",
+        "pass_days_left": pass_days_left,
+        "pass_expire_text": pass_expire_text,
+        "remaining_minutes": total_min,
+        "remaining_text": remaining_text,
         "free_minutes": free_min,
         "paid_minutes": paid_min,
         "total_minutes": total_min,
@@ -507,7 +516,7 @@ class ZzzNativeCloudClient:
         bit_rate: int = DEFAULT_NAP_BIT_RATE,
         resolution: str = DEFAULT_NAP_RESOLUTION,
         use_paid_time: bool = False,
-        max_queue_time: int = 120,
+        max_queue_time: int = 1800,
     ):
         self.store = ZzzNativeSessionStore(data_dir)
         self.sidecar_url = sidecar_url.strip()
@@ -520,7 +529,7 @@ class ZzzNativeCloudClient:
         self.bit_rate = int(bit_rate or DEFAULT_NAP_BIT_RATE)
         self.resolution = resolution.strip() or DEFAULT_NAP_RESOLUTION
         self.use_paid_time = bool(use_paid_time)
-        self.max_queue_time = max(15, int(max_queue_time or 120))
+        self.max_queue_time = max(0, int(max_queue_time if max_queue_time is not None else 1800))
 
         self._lock = threading.RLock()
         self._qr_state: dict[str, Any] = {}
@@ -570,7 +579,7 @@ class ZzzNativeCloudClient:
                 self.resolution = resolution.strip()
             if use_paid_time is not None:
                 self.use_paid_time = bool(use_paid_time)
-            if max_queue_time is not None and int(max_queue_time) > 0:
+            if max_queue_time is not None and int(max_queue_time) >= 0:
                 self.max_queue_time = int(max_queue_time)
 
     def _sidecar(self) -> NativeSidecarClient:
@@ -949,6 +958,8 @@ class ZzzNativeCloudClient:
         account_tag: str = "default",
         *,
         stop_event: threading.Event | None = None,
+        max_queue_time: int | None = None,
+        on_quota: Any = None,
     ) -> dict[str, Any]:
         """Login -> check wallet/status -> dispatch cloud pod -> open cgm-webrtc native session."""
         tag = sanitize_account_tag(account_tag)
@@ -969,8 +980,13 @@ class ZzzNativeCloudClient:
         creds = self.ensure_valid_creds(tag)
         headers = self._cg_headers(creds)
 
-        # 1. Wallet quota check
+        # 1. Wallet quota check (report immediately before dispatch/queue wait)
         quota = self.fetch_wallet_quota(tag, creds=creds)
+        if quota and callable(on_quota):
+            try:
+                on_quota(dict(quota))
+            except Exception:
+                pass
         total_min = int(quota.get("total_minutes") or 0)
         has_card = bool(quota.get("has_play_card"))
         if quota and total_min <= 0 and not has_card:
@@ -1107,7 +1123,12 @@ class ZzzNativeCloudClient:
                 self._active_headers = headers
                 self._last_queue_info = dict(qinfo)
             try:
-                finish_result = self._poll_dispatch_queue(headers, ticket, stop_event=stop_event)
+                finish_result = self._poll_dispatch_queue(
+                    headers,
+                    ticket,
+                    stop_event=stop_event,
+                    max_queue_time=max_queue_time,
+                )
             finally:
                 with self._lock:
                     self._active_ticket = ""
@@ -1195,8 +1216,12 @@ class ZzzNativeCloudClient:
         ticket: str,
         *,
         stop_event: threading.Event | None = None,
+        max_queue_time: int | None = None,
     ) -> dict[str, Any]:
-        deadline = time.monotonic() + float(self.max_queue_time)
+        eff_timeout = self.max_queue_time if max_queue_time is None else max(0, int(max_queue_time))
+        deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout > 0 else float("inf")
+        start_ts = time.monotonic()
+        last_log_ts = 0.0
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 self._leave_queue(headers, ticket)
@@ -1223,10 +1248,23 @@ class ZzzNativeCloudClient:
                 return tdata.get("finish_result") or {}
             if ts in ("FAILED", "GAME_MAINTENANCE", "OP_KICK_OUT", "DEVICE_CONFLICT", "TIMEOUT"):
                 raise RuntimeError(f"云·绝区零排队失败: {ts}")
+            now_ts = time.monotonic()
+            if (now_ts - last_log_ts) >= 15.0:
+                last_log_ts = now_ts
+                qinfo = tdata.get("queue_info") or {}
+                logger.info(
+                    "Cloud ZZZ 排队中 status=%s rank=%s/%s wait=%ss elapsed=%ds/%s",
+                    ts or "QUEUED",
+                    qinfo.get("queue_pos", qinfo.get("rank", "?")),
+                    qinfo.get("queue_len", "?"),
+                    qinfo.get("wait_time", "?"),
+                    int(now_ts - start_ts),
+                    f"{eff_timeout}s" if eff_timeout > 0 else "unlimited",
+                )
             time.sleep(2.5)
 
         self._leave_queue(headers, ticket)
-        raise RuntimeError(f"云·绝区零排队超时 ({self.max_queue_time}s)")
+        raise RuntimeError(f"云·绝区零排队超时 ({eff_timeout}s)")
 
     def _leave_queue(self, headers: dict[str, str], ticket: str) -> None:
         if not ticket or not headers:

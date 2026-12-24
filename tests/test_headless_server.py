@@ -111,6 +111,11 @@ def test_native_stream_signing_protobuf_and_wallet() -> None:
             "play_card": {"short_msg": "有效"},
         }
     )
+    assert q["checked"] is True
+    assert q["has_pass"] is True
+    assert q["pass_name"] == "畅玩卡"
+    assert q["remaining_minutes"] == 230
+    assert "免费 180 分钟" in q["remaining_text"]
     assert q["free_minutes"] == 180
     assert q["coin_num"] == 500
     assert q["paid_minutes"] == 50
