@@ -122,8 +122,16 @@ def test_native_stream_signing_protobuf_and_wallet() -> None:
     assert q["has_play_card"] is True
     assert q["exhausted"] is False
 
-    q_empty = parse_wallet_to_cloud_quota({"free_time": {"free_time": "0"}, "coin": {"coin_num": "0"}})
+    q_empty = parse_wallet_to_cloud_quota(
+        {
+            "free_time": {"free_time": "0"},
+            "coin": {"coin_num": "0"},
+            "play_card": {"short_msg": "已过期", "remaining_sec": "0"},
+        }
+    )
     assert q_empty["total_minutes"] == 0
+    assert q_empty["has_pass"] is False
+    assert q_empty["has_play_card"] is False
     assert q_empty["exhausted"] is True
 
 
@@ -187,6 +195,183 @@ def test_task_catalog_chinese_config_crud(tmp_path: Path) -> None:
     # Redemption codes
     rc = cat.update_task_config("redemption_code", {"codes": ["ZZZFREE100", "ZENLESSGIFT"]})
     assert rc["values"]["codes"] == ["ZZZFREE100", "ZENLESSGIFT"]
+
+    # RandomPlay & Coffee transport_point defaults match upstream OneDragon enums (with spaces around '-')
+    rp_cfg = cat.get_task_config("random_play")
+    assert rp_cfg["values"]["transport_point"] == "录像店 - 柜台"
+    rp_legacy = cat.update_task_config("random_play", {"transport_point": "六分街-录像店"})
+    assert rp_legacy["values"]["transport_point"] == "录像店 - 柜台"
+
+    cf_cfg = cat.get_task_config("coffee")
+    assert cf_cfg["values"]["transport_point"] == "六分街 - 咖啡店"
+    cf_legacy = cat.update_task_config("coffee", {"transport_point": "六分街-咖啡店"})
+    assert cf_legacy["values"]["transport_point"] == "六分街 - 咖啡店"
+
+    # Legacy YAML value on disk auto-normalizes on read and in-place migration
+    rp_yml = tmp_path / "config" / "01" / "one_dragon" / "random_play.yml"
+    rp_yml.parent.mkdir(parents=True, exist_ok=True)
+    rp_yml.write_text("transport_point: '澄辉坪-录像店营业点'\n", encoding="utf-8")
+    rp_reloaded = cat.get_task_config("random_play")
+    assert rp_reloaded["values"]["transport_point"] == "澄辉坪 - 录像店营业点"
+    assert cat.migrate_legacy_configs() == 1
+    assert "澄辉坪 - 录像店营业点" in rp_yml.read_text(encoding="utf-8")
+
+
+def test_ensure_entered_game_skips_in_world_and_runs_on_title(tmp_path: Path) -> None:
+    import types
+    import numpy as np
+
+    from plugins.headless_server.runtime import HeadlessRuntime
+
+    rt = HeadlessRuntime(
+        repo_root=tmp_path,
+        data_dir=tmp_path / "userdata",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+
+    class _FakeRes:
+        def __init__(self, is_success: bool, status: str = "") -> None:
+            self.is_success = is_success
+            self.status = status
+
+    clicks: list[tuple[int, int]] = []
+    screen_seq: list[str | None] = ["大世界-普通"]
+
+    class _FakeEnterGame:
+        def __init__(self, ctx, switch: bool = False) -> None:
+            self.ctx = ctx
+            self.switch = switch
+
+        def check_and_update_current_screen(self, screen, screen_name_list=None):
+            return screen_seq.pop(0) if len(screen_seq) > 1 else screen_seq[0]
+
+        def check_game_data_updated(self, screen, back_to_check_screen: bool = False):
+            return None
+
+        def round_by_find_area(self, screen, screen_name: str, area_name: str):
+            return _FakeRes(False)
+
+        def is_gray_loading_screen(self, screen) -> bool:
+            return False
+
+        def check_enter_click_status_text(self, screen, include_enter_click: bool = False):
+            return None, None
+
+        def check_screen_to_interact(self, screen):
+            return None
+
+        def match_login_error(self, screen):
+            return None
+
+    fake_mod = types.ModuleType("zzz_od.operation.enter_game.enter_game")
+    fake_mod.EnterGame = _FakeEnterGame  # type: ignore[attr-defined]
+
+    class _FakePoint:
+        def __init__(self, x: int, y: int) -> None:
+            self.x = x
+            self.y = y
+
+    fake_point_mod = types.ModuleType("one_dragon.base.geometry.point")
+    fake_point_mod.Point = _FakePoint  # type: ignore[attr-defined]
+
+    class _FakeCtx:
+        class controller:
+            @staticmethod
+            def get_screenshot():
+                return np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+            @staticmethod
+            def click(pos):
+                clicks.append((pos.x, pos.y))
+                return True
+
+            @staticmethod
+            def btn_tap(key: str):
+                return True
+
+    with mock.patch.dict(
+        sys.modules,
+        {
+            "one_dragon": types.ModuleType("one_dragon"),
+            "one_dragon.base": types.ModuleType("one_dragon.base"),
+            "one_dragon.base.geometry": types.ModuleType("one_dragon.base.geometry"),
+            "one_dragon.base.geometry.point": fake_point_mod,
+            "zzz_od": types.ModuleType("zzz_od"),
+            "zzz_od.operation": types.ModuleType("zzz_od.operation"),
+            "zzz_od.operation.enter_game": types.ModuleType("zzz_od.operation.enter_game"),
+            "zzz_od.operation.enter_game.enter_game": fake_mod,
+        },
+    ), mock.patch.object(rt._stop_event, "wait", return_value=False):
+        # 1. Already in big world -> returns immediately without clicking
+        screen_seq[:] = ["大世界-普通"]
+        ok, err = rt._ensure_entered_game(_FakeCtx(), "r1")
+        assert ok is True
+        assert err == ""
+        assert clicks == []
+
+        # 2. Cloud ZZZ blank TV title screen -> clicks (960, 940), next frame is in big world
+        screen_seq[:] = [None, "大世界-普通"]
+        ok, err = rt._ensure_entered_game(_FakeCtx(), "r2")
+        assert ok is True
+        assert err == ""
+        assert clicks == [(960, 940)]
+
+        # 3. Stop event cancels cleanly
+        rt._stop_event.set()
+        screen_seq[:] = [None]
+        ok, err = rt._ensure_entered_game(_FakeCtx(), "r3")
+        rt._stop_event.clear()
+        assert ok is False
+        assert "手动停止" in err
+
+
+def test_execute_single_od_app_uses_run_context(tmp_path: Path) -> None:
+    from plugins.headless_server.runtime import HeadlessRuntime
+
+    rt = HeadlessRuntime(
+        repo_root=tmp_path,
+        data_dir=tmp_path / "userdata",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+
+    seen: list[tuple[str, int, str]] = []
+
+    class _FakeRes:
+        success = True
+        status = "全部领取完成"
+
+    class _FakeApp:
+        def execute(self):
+            return _FakeRes()
+
+    class _FakeRunCtx:
+        current_app_id = None
+        current_instance_idx = None
+        current_group_id = None
+        current_application = None
+
+        def is_app_registered(self, app_id: str) -> bool:
+            return app_id == "email"
+
+        def get_application(self, app_id: str, instance_idx: int, group_id: str):
+            seen.append((app_id, instance_idx, group_id))
+            return _FakeApp()
+
+    class _FakeCtx:
+        current_instance_idx = 1
+        run_context = _FakeRunCtx()
+
+    ok, err = rt._execute_single_od_app(_FakeCtx(), "email")
+    assert ok is True
+    assert err == "全部领取完成"
+    assert seen == [("email", 1, "one_dragon")]
+    assert _FakeCtx.run_context.current_app_id is None
+
+    ok2, err2 = rt._execute_single_od_app(_FakeCtx(), "unknown_app")
+    assert ok2 is False
+    assert "未在 OneDragon 中找到应用" in err2
 
 
 def test_cloud_controller_rgb_screenshot_and_inputs() -> None:

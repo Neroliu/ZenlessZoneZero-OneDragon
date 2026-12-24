@@ -342,6 +342,14 @@ class HeadlessRuntime:
             self._active_ctx = ctx
             ctx.run_context.start_running()
 
+            if not self._stop_event.is_set():
+                entered, enter_err = self._ensure_entered_game(ctx, run_id)
+                if not entered:
+                    final_status = "cancelled" if self._stop_event.is_set() else "failed"
+                    final_err = enter_err or "进入云·绝区零大世界失败"
+                    logger.error("[ZZZ:%s] 进入游戏失败: %s", run_id, final_err)
+                    return
+
             for tid in tasks:
                 if self._stop_event.is_set():
                     final_status = "cancelled"
@@ -403,6 +411,7 @@ class HeadlessRuntime:
             logger.info("[ZZZ:%s] 任务结束 status=%s err=%s", run_id, final_status, final_err)
 
     def _create_cloud_context(self) -> Any:
+        self.task_catalog.migrate_legacy_configs()
         install_linux_compat()
         src_dir = str(self.repo_root / "src")
         if src_dir not in sys.path:
@@ -426,6 +435,108 @@ class HeadlessRuntime:
         ctx.init_for_application()
         return ctx
 
+    def _ensure_entered_game(
+        self,
+        ctx: Any,
+        run_id: str,
+        *,
+        timeout_s: float = 180.0,
+    ) -> tuple[bool, str]:
+        """Ensure Cloud ZZZ has passed the title/login screen and reached the normal world.
+
+        Unlike local PC ZZZ, Cloud ZZZ (`-platform_type cloud_pc`) auto-logs in via RMQ
+        and often renders the TV title screen without the `点击进入游戏` label — clicking
+        the title screen area `(960, 940)` immediately starts loading into the world.
+        This loop combines OneDragon's `EnterGame` detectors (big world, loading, data
+        update, monthly card / event popups) with Cloud ZZZ title-click fallback.
+        """
+        from one_dragon.base.geometry.point import Point
+        from zzz_od.operation.enter_game.enter_game import EnterGame
+
+        world_screens = ["大世界-普通", "大世界-勘域"]
+        op = EnterGame(ctx, switch=False)
+        deadline = time.monotonic() + max(30.0, float(timeout_s))
+        title_clicks = 0
+        last_status = ""
+
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set():
+                return False, "任务已手动停止"
+
+            screen = ctx.controller.get_screenshot()
+            if screen is None:
+                self._stop_event.wait(1.0)
+                continue
+
+            # 1. Already in the big world?
+            cur = op.check_and_update_current_screen(screen, screen_name_list=world_screens)
+            if cur in world_screens:
+                logger.info("[ZZZ:%s] 已进入游戏大世界 (%s)", run_id, cur)
+                return True, ""
+
+            # 2. Game data updated prompt
+            upd = op.check_game_data_updated(screen, back_to_check_screen=False)
+            if upd is not None:
+                last_status = str(getattr(upd, "status", "游戏数据更新"))
+                logger.info("[ZZZ:%s] 进入游戏处理提示: %s", run_id, last_status)
+                self._stop_event.wait(2.5)
+                continue
+
+            # 3. Loading screen / gray transition screen
+            loading_res = op.round_by_find_area(screen, "加载中", "加载中")
+            if getattr(loading_res, "is_success", False) or op.is_gray_loading_screen(screen):
+                if last_status != "加载中":
+                    logger.info("[ZZZ:%s] 正在加载进入游戏大世界...", run_id)
+                last_status = "加载中"
+                self._stop_event.wait(2.0)
+                continue
+
+            # 4. Explicit title-screen status text (`点击进入游戏` / `加载配置数据中` / etc.)
+            match_word, _ = op.check_enter_click_status_text(screen, include_enter_click=True)
+            if match_word is not None:
+                last_status = match_word
+                if match_word == "点击进入游戏":
+                    title_clicks += 1
+                    logger.info("[ZZZ:%s] 识别到「点击进入游戏」，执行点击 (第 %d 次)", run_id, title_clicks)
+                    ctx.controller.click(Point(960, 940))
+                    self._stop_event.wait(2.5)
+                else:
+                    logger.info("[ZZZ:%s] 等待进入游戏状态: %s", run_id, match_word)
+                    self._stop_event.wait(2.0)
+                continue
+
+            # 5. Post-login popups (monthly card, 10-pull event, anniversary, reconnect, back btn)
+            interact = op.check_screen_to_interact(screen)
+            if interact is not None:
+                last_status = str(getattr(interact, "status", "弹窗交互"))
+                logger.info("[ZZZ:%s] 进入游戏处理弹窗: %s", run_id, last_status)
+                self._stop_event.wait(1.5)
+                continue
+
+            # 6. Login error prompts (`确定` / `重试`)
+            err_res = op.match_login_error(screen)
+            if err_res is not None:
+                last_status = str(getattr(err_res, "status", "登录提示"))
+                logger.info("[ZZZ:%s] 进入游戏处理提示按钮: %s", run_id, last_status)
+                self._stop_event.wait(1.5)
+                continue
+
+            # 7. Cloud ZZZ TV title screen (no `点击进入游戏` text rendered) or unknown modal:
+            # click the VCR/enter area (960, 940) which avoids bottom-left settings/notice icons.
+            title_clicks += 1
+            if title_clicks > 1 and title_clicks % 4 == 0:
+                logger.info("[ZZZ:%s] 仍未进入大世界，尝试按 ESC 关闭可能存在的未知弹窗 (第 %d 次)", run_id, title_clicks)
+                ctx.controller.btn_tap("esc")
+                last_status = "尝试ESC关闭弹窗"
+                self._stop_event.wait(2.0)
+            else:
+                logger.info("[ZZZ:%s] 点击云·绝区零标题画面进入游戏 (第 %d 次)", run_id, title_clicks)
+                ctx.controller.click(Point(960, 940))
+                last_status = "点击标题画面"
+                self._stop_event.wait(3.0)
+
+        return False, f"进入云·绝区零大世界超时 (最后状态: {last_status or '未知画面'})"
+
     def _execute_single_od_app(self, ctx: Any, app_id: str) -> tuple[bool, str]:
         if app_id == "one_dragon":
             from zzz_od.application.one_dragon_app.zzz_one_dragon_app import ZOneDragonApp
@@ -434,11 +545,23 @@ class HeadlessRuntime:
             res = app.execute()
             return bool(res.success), str(res.status or "")
 
-        # Resolve any registered OneDragon application via factory_manager
-        app = ctx.factory_manager.get_application(app_id, ctx.current_instance_idx, "one_dragon")
-        if app is None:
+        # Resolve any registered OneDragon application via run_context
+        instance_idx = ctx.current_instance_idx
+        group_id = "one_dragon"
+        if not ctx.run_context.is_app_registered(app_id):
             return False, f"未在 OneDragon 中找到应用: {app_id}"
-        res = app.execute()
+        app = ctx.run_context.get_application(app_id, instance_idx, group_id)
+        ctx.run_context.current_app_id = app_id
+        ctx.run_context.current_instance_idx = instance_idx
+        ctx.run_context.current_group_id = group_id
+        ctx.run_context.current_application = app
+        try:
+            res = app.execute()
+        finally:
+            ctx.run_context.current_app_id = None
+            ctx.run_context.current_instance_idx = None
+            ctx.run_context.current_group_id = None
+            ctx.run_context.current_application = None
         return bool(res.success), str(res.status or "")
 
     # ── Interactive remote input & screenshot helpers ─────────────────────────

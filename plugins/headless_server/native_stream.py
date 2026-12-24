@@ -247,7 +247,12 @@ def parse_wallet_to_cloud_quota(wallet_data: dict[str, Any]) -> dict[str, Any]:
     if total_min == 0 and (free_min > 0 or paid_min > 0):
         total_min = free_min + paid_min
     play_card_sec = _int_or_zero(play_card.get("remaining_sec") or play_card.get("remained_sec"))
-    has_play_card = bool(play_card_sec > 0 or play_card.get("short_msg"))
+    pass_expire_text = str(play_card.get("short_msg") or "").strip()
+    _inactive_card_tokens = ("过期", "未开通", "未购买", "无", "到期")
+    has_play_card = bool(
+        play_card_sec > 0
+        or (pass_expire_text and not any(tok in pass_expire_text for tok in _inactive_card_tokens))
+    )
 
     exhausted = bool(total_min <= 0 and not has_play_card)
     summary_parts = [f"免费 {free_min} 分钟"]
@@ -257,7 +262,6 @@ def parse_wallet_to_cloud_quota(wallet_data: dict[str, Any]) -> dict[str, Any]:
     if has_play_card:
         summary_parts.append("畅玩卡有效")
     pass_days_left = (play_card_sec // 86400) if play_card_sec > 0 else None
-    pass_expire_text = str(play_card.get("short_msg") or "").strip()
 
     return {
         "checked": True,
@@ -1081,11 +1085,18 @@ class ZzzNativeCloudClient:
         height = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1080
         di_obj = {
             "operationSystem": "Windows 10",
+            "deviceName": "DESKTOP-CLOUD",
             "deviceModel": "PC",
+            "graphicsDeviceName": "PC",
+            "graphicsDeviceType": "Direct3D11",
+            "graphicsDeviceVendor": "NVIDIA",
+            "graphicsDeviceVersion": "Direct3D 11.0",
+            "graphicsMemorySize": 8192,
             "processorCount": os.cpu_count() or 4,
-            "processorFrequency": os.cpu_count() or 4,
-            "processorType": "unknown",
-            "systemMemorySize": 16,
+            "processorFrequency": 3000,
+            "processorType": "x86_64",
+            "systemMemorySize": 16384,
+            "safeArea": f"0,0,{width},{height}",
             "DeviceSoC": "unknown",
             "serial_number": f"{creds.device_id}_{creds.aid}",
         }

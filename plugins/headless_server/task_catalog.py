@@ -211,12 +211,12 @@ TASK_FIELD_DEFS: dict[str, list[dict[str, Any]]] = {
             "section": "录像店营业",
             "kind": "select",
             "type": "string",
-            "default": "六分街-录像店",
-            "options": ["六分街-录像店", "澄辉坪-随便观", "布亚斯特城区-录像店"],
+            "default": "录像店 - 柜台",
+            "options": ["录像店 - 柜台", "澄辉坪 - 录像店营业点", "布亚斯特城区 - 录像店营业点"],
             "option_labels": {
-                "六分街-录像店": "六分街 · 录像店",
-                "澄辉坪-随便观": "澄辉坪 · 随便观",
-                "布亚斯特城区-录像店": "布亚斯特城区 · 录像店",
+                "录像店 - 柜台": "录像店 · 柜台（六分街）",
+                "澄辉坪 - 录像店营业点": "澄辉坪 · 录像店营业点",
+                "布亚斯特城区 - 录像店营业点": "布亚斯特城区 · 录像店营业点",
             },
             "_storage": ("app", "random_play", "transport_point"),
         },
@@ -249,12 +249,12 @@ TASK_FIELD_DEFS: dict[str, list[dict[str, Any]]] = {
             "section": "咖啡店",
             "kind": "select",
             "type": "string",
-            "default": "六分街-咖啡店",
-            "options": ["六分街-咖啡店", "澄辉坪-汀曼咖啡", "布亚斯特城区-片刻闲"],
+            "default": "六分街 - 咖啡店",
+            "options": ["六分街 - 咖啡店", "澄辉坪 - 汀曼咖啡", "布亚斯特城区 - 片刻闲"],
             "option_labels": {
-                "六分街-咖啡店": "六分街 · 咖啡店",
-                "澄辉坪-汀曼咖啡": "澄辉坪 · 汀曼咖啡",
-                "布亚斯特城区-片刻闲": "布亚斯特城区 · 片刻闲",
+                "六分街 - 咖啡店": "六分街 · 咖啡店",
+                "澄辉坪 - 汀曼咖啡": "澄辉坪 · 汀曼咖啡",
+                "布亚斯特城区 - 片刻闲": "布亚斯特城区 · 片刻闲",
             },
             "_storage": ("app", "coffee", "transport_point"),
         },
@@ -750,6 +750,8 @@ class ZzzTaskCatalog:
             if isinstance(value, list):
                 return [str(s).strip() for s in value if str(s).strip()]
             return []
+        if isinstance(value, str):
+            return self._normalize_select_value(fdef, value)
         return str(value) if value is not None else ""
 
     def resolve_task_id(self, name_or_id: str) -> str:
@@ -788,6 +790,59 @@ class ZzzTaskCatalog:
                 )
             return result
 
+    _LEGACY_SELECT_ALIASES: dict[str, str] = {
+        "六分街-录像店": "录像店 - 柜台",
+        "澄辉坪-随便观": "澄辉坪 - 录像店营业点",
+        "澄辉坪-录像店营业点": "澄辉坪 - 录像店营业点",
+        "布亚斯特城区-录像店": "布亚斯特城区 - 录像店营业点",
+        "布亚斯特城区-录像店营业点": "布亚斯特城区 - 录像店营业点",
+        "六分街-咖啡店": "六分街 - 咖啡店",
+        "澄辉坪-汀曼咖啡": "澄辉坪 - 汀曼咖啡",
+        "布亚斯特城区-片刻闲": "布亚斯特城区 - 片刻闲",
+    }
+
+    @classmethod
+    def _normalize_select_value(cls, fdef: dict[str, Any], value: Any) -> Any:
+        if fdef.get("kind") != "select" or not isinstance(value, str):
+            return value
+        opts = fdef.get("options") or []
+        if value in opts:
+            return value
+        stripped = value.strip()
+        mapped = cls._LEGACY_SELECT_ALIASES.get(stripped)
+        if mapped and mapped in opts:
+            return mapped
+        # Fallback: ignore spaces around '-' when matching enum option labels
+        compact = stripped.replace(" ", "")
+        for opt in opts:
+            if isinstance(opt, str) and opt.replace(" ", "") == compact:
+                return opt
+        return value
+
+    def migrate_legacy_configs(self) -> int:
+        """Rewrite any legacy select option strings on disk so OneDragon reads valid enum values."""
+        migrated = 0
+        with self._lock:
+            for fdefs in TASK_FIELD_DEFS.values():
+                for fdef in fdefs:
+                    storage = fdef.get("_storage")
+                    if not storage or storage[0] != "app" or fdef.get("kind") != "select":
+                        continue
+                    app_id, key = storage[1], storage[2]
+                    path = self._app_yml_path(app_id)
+                    if not path.is_file():
+                        continue
+                    doc = self._read_yaml(path)
+                    if key not in doc:
+                        continue
+                    old_val = doc[key]
+                    new_val = self._normalize_select_value(fdef, old_val)
+                    if new_val != old_val:
+                        doc[key] = new_val
+                        self._write_yaml(path, doc)
+                        migrated += 1
+        return migrated
+
     def _read_field_value(self, fdef: dict[str, Any], enables: dict[str, bool]) -> Any:
         storage = fdef["_storage"]
         kind = storage[0]
@@ -797,7 +852,7 @@ class ZzzTaskCatalog:
             app_id, key = storage[1], storage[2]
             doc = self._read_yaml(self._app_yml_path(app_id))
             if key in doc:
-                return copy.deepcopy(doc[key])
+                return self._normalize_select_value(fdef, copy.deepcopy(doc[key]))
             return copy.deepcopy(fdef["default"])
         if kind == "redemption_codes":
             doc = self._read_yaml(self.redemption_yml_path)
