@@ -290,12 +290,29 @@ class HeadlessApiService:
             if m == "GET" and p == "/api/cloudgame/status":
                 tag = self._resolve_account_tag(payload, q)
                 return 200, envelope(True, "ok", self.runtime.get_cloud_status(tag))
-            if m == "POST" and p in ("/api/cloudgame/start", "/api/cloudgame/enter"):
+            if m == "POST" and p == "/api/cloudgame/start":
+                self.runtime.sync_cloud_settings()
+                tag = self._resolve_account_tag(payload, q)
+                purpose = str(payload.get("purpose") or "").strip().lower()
+                if purpose == "login":
+                    self.runtime.cloud_client.prepare_login_session(tag)
+                    st = self.runtime.get_cloud_status(tag)
+                    st["purpose"] = "login"
+                    return 200, envelope(True, "云·绝区零扫码登录环境已就绪", st)
+                res = self.runtime.cloud_client.start_stream(tag)
+                return 200, envelope(True, "云·绝区零原生流已就绪", res)
+            if m == "POST" and p == "/api/cloudgame/enter":
                 self.runtime.sync_cloud_settings()
                 tag = self._resolve_account_tag(payload, q)
                 res = self.runtime.cloud_client.start_stream(tag)
                 return 200, envelope(True, "云·绝区零原生流已就绪", res)
             if m == "POST" and p == "/api/cloudgame/stop":
+                purpose = str(payload.get("purpose") or "all").strip().lower()
+                if purpose == "login":
+                    self.runtime.cloud_client.clear_login_session()
+                    st = self.runtime.get_cloud_status()
+                    st["purpose"] = "login"
+                    return 200, envelope(True, "已关闭扫码登录会话", st)
                 self.runtime.cloud_client.stop_stream()
                 return 200, envelope(True, "已离开云·绝区零", self.runtime.get_cloud_status())
 
@@ -309,6 +326,8 @@ class HeadlessApiService:
                 "/api/cloudgame/login/qrcode/refresh",
             ):
                 tag = self._resolve_account_tag(payload, q)
+                if p == "/api/cloudgame/login/open" and bool(payload.get("force", False)):
+                    self.runtime.cloud_client.clear_login_session()
                 res = _enrich_qr_payload(self.runtime.cloud_client.start_qr_login(tag))
                 return 200, envelope(True, "已生成米游社扫码二维码，请使用米游社 APP 扫码确认", res)
             if m == "POST" and p == "/api/cloudgame/session/logout":

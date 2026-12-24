@@ -257,6 +257,7 @@ def parse_wallet_to_cloud_quota(wallet_data: dict[str, Any]) -> dict[str, Any]:
         summary_parts.append("畅玩卡有效")
 
     return {
+        "checked": True,
         "free_minutes": free_min,
         "paid_minutes": paid_min,
         "total_minutes": total_min,
@@ -523,6 +524,7 @@ class ZzzNativeCloudClient:
 
         self._lock = threading.RLock()
         self._qr_state: dict[str, Any] = {}
+        self._login_account_tag: str = ""
         self._active_session_id: str = ""
         self._active_account_tag: str = ""
         self._active_ticket: str = ""
@@ -633,8 +635,24 @@ class ZzzNativeCloudClient:
 
     # ── Zero-Chromium Passport QR Login ───────────────────────────────────────
 
+    def prepare_login_session(self, account_tag: str = "default") -> dict[str, Any]:
+        """Prepare a pure-HTTP QR login session for account_tag without starting a WebRTC game stream."""
+        tag = sanitize_account_tag(account_tag)
+        with self._lock:
+            self._login_account_tag = tag
+            if self._qr_state.get("account_tag") and self._qr_state.get("account_tag") != tag:
+                self._qr_state = {}
+        return self.get_status(tag)
+
+    def clear_login_session(self) -> None:
+        """Clear transient QR login state without disturbing any active WebRTC game stream."""
+        with self._lock:
+            self._qr_state = {}
+
     def start_qr_login(self, account_tag: str = "default") -> dict[str, Any]:
         tag = sanitize_account_tag(account_tag)
+        with self._lock:
+            self._login_account_tag = tag
         existing = self.store.load(tag)
         device_id = (existing.device_id if existing and existing.device_id else str(uuid.uuid4()))
 
@@ -771,7 +789,9 @@ class ZzzNativeCloudClient:
     def poll_login_status(self, account_tag: str | None = None) -> dict[str, Any]:
         with self._lock:
             qr = dict(self._qr_state)
-            tag = sanitize_account_tag(account_tag or qr.get("account_tag") or "default")
+            tag = sanitize_account_tag(
+                account_tag or qr.get("account_tag") or self._login_account_tag or "default"
+            )
 
         # If a QR login flow is active for this tag, poll queryQRLoginStatus
         if qr and qr.get("ticket") and qr.get("account_tag") == tag and qr.get("status") not in ("Confirmed", "Expired"):

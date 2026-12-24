@@ -359,3 +359,73 @@ def test_main_headless_uses_rotating_file_handler(tmp_path: Path) -> None:
             if h not in orig_handlers:
                 h.close()
         root_logger.handlers[:] = orig_handlers
+
+
+def test_cloudgameuid_login_session_handshake(tmp_path: Path) -> None:
+    """Verify CloudGameUID zod登录 flow: start(purpose=login) -> login/status -> login/open -> stop(purpose=login)."""
+    from plugins.headless_server.runtime import HeadlessRuntime
+    from plugins.headless_server.server import HeadlessApiService
+
+    rt = HeadlessRuntime(
+        repo_root=tmp_path,
+        data_dir=tmp_path / "userdata",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    svc = HeadlessApiService(rt, access_token="tok-login")
+    hdr = "Bearer tok-login"
+
+    # 1. start(purpose=login) must succeed for an unauthenticated account without starting WebRTC stream
+    with mock.patch.object(rt.cloud_client, "start_stream", side_effect=AssertionError("must not start stream")):
+        st, body = svc.handle_json(
+            "POST",
+            "/api/cloudgame/start",
+            body={"account_tag": "zzz_user_01", "purpose": "login"},
+            auth_header=hdr,
+        )
+        assert st == 200
+        assert body["success"] is True
+        assert body["data"]["purpose"] == "login"
+        assert body["data"]["account_tag"] == "zzz_user_01"
+        assert body["data"]["logged_in"] is False
+
+    # 2. login/status without query param remembers the prepared account_tag
+    st, body = svc.handle_json("GET", "/api/cloudgame/login/status", auth_header=hdr)
+    assert st == 200
+    assert body["data"]["account_tag"] == "zzz_user_01"
+    assert body["data"]["logged_in"] is False
+
+    # 3. login/open creates QR code for that account_tag
+    with mock.patch.object(
+        rt.cloud_client,
+        "start_qr_login",
+        return_value={
+            "account_tag": "zzz_user_01",
+            "ticket": "t-qr-1",
+            "url": "https://user.mihoyo.com/qr?t=1",
+            "status": "Created",
+            "stage": "qr_ready",
+            "logged_in": False,
+            "qrcode_available": True,
+        },
+    ):
+        st, body = svc.handle_json(
+            "POST",
+            "/api/cloudgame/login/open",
+            body={"account_tag": "zzz_user_01", "force": False},
+            auth_header=hdr,
+        )
+        assert st == 200
+        assert body["data"]["qr_available"] is True
+
+    # 4. stop(purpose=login) clears QR state without tearing down any active task stream
+    with mock.patch.object(rt.cloud_client, "stop_stream", side_effect=AssertionError("must not stop task stream")):
+        st, body = svc.handle_json(
+            "POST",
+            "/api/cloudgame/stop",
+            body={"purpose": "login"},
+            auth_header=hdr,
+        )
+        assert st == 200
+        assert body["data"]["purpose"] == "login"
+
