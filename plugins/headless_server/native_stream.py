@@ -959,6 +959,7 @@ class ZzzNativeCloudClient:
         *,
         stop_event: threading.Event | None = None,
         max_queue_time: int | None = None,
+        use_paid_time: bool | None = None,
         on_quota: Any = None,
     ) -> dict[str, Any]:
         """Login -> check wallet/status -> dispatch cloud pod -> open cgm-webrtc native session."""
@@ -1053,13 +1054,24 @@ class ZzzNativeCloudClient:
         pre_data = r_pre.get("data") or {}
         q_norm = pre_data.get("queue_info") or {}
         norm_len = int(q_norm.get("queue_len") or 0)
-        use_coin = self.use_paid_time and norm_len > 0 and (int(quota.get("coin_num") or 0) >= 10 or has_card)
+        eff_use_paid = self.use_paid_time if use_paid_time is None else bool(use_paid_time)
+        has_wallet_time = (
+            int(quota.get("coin_num") or 0) >= 10
+            or int(quota.get("paid_minutes") or 0) > 0
+            or has_card
+        )
+        if eff_use_paid and not has_wallet_time:
+            logger.warning(
+                "Cloud ZZZ 用户选择优先使用钱包时长，但当前无可用邦邦点/畅玩卡，自动回退免费队列"
+            )
+        use_coin = eff_use_paid and has_wallet_time
         queue_type = "coin" if use_coin else ""
         logger.info(
-            "Cloud ZZZ dispatch node=%s regions=%s normal_queue=%d queue_type=%r",
+            "Cloud ZZZ dispatch node=%s regions=%s normal_queue=%d use_paid=%s queue_type=%r",
             node_id,
             regions,
             norm_len,
+            eff_use_paid,
             queue_type,
         )
 

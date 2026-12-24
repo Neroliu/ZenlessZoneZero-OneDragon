@@ -231,12 +231,15 @@ class HeadlessApiService:
                     return 400, envelope(False, "tasks 必须为非空任务列表")
                 raw_q_timeout = payload.get("max_queue_time")
                 max_q_time = int(raw_q_timeout) if raw_q_timeout is not None else None
+                raw_paid = payload.get("use_paid_time")
+                use_paid = bool(raw_paid) if raw_paid is not None else None
                 res = self.runtime.run_tasks_async(
                     [str(t) for t in tasks],
                     account_tag=self._resolve_account_tag(payload, q),
                     exit_browser_after=bool(payload.get("exit_browser_after", True)),
                     notify=bool(payload.get("notify", False)),
                     max_queue_time=max_q_time,
+                    use_paid_time=use_paid,
                 )
                 return (200 if res.get("started") else 409), envelope(
                     bool(res.get("started")), res.get("message", "任务已启动"), res
@@ -247,12 +250,15 @@ class HeadlessApiService:
                     return 400, envelope(False, "缺少 task 参数")
                 raw_q_timeout = payload.get("max_queue_time")
                 max_q_time = int(raw_q_timeout) if raw_q_timeout is not None else None
+                raw_paid = payload.get("use_paid_time")
+                use_paid = bool(raw_paid) if raw_paid is not None else None
                 res = self.runtime.run_tasks_async(
                     [str(task)],
                     account_tag=self._resolve_account_tag(payload, q),
                     exit_browser_after=bool(payload.get("exit_browser_after", True)),
                     notify=bool(payload.get("notify", False)),
                     max_queue_time=max_q_time,
+                    use_paid_time=use_paid,
                 )
                 return (200 if res.get("started") else 409), envelope(
                     bool(res.get("started")), res.get("message", "任务已启动"), res

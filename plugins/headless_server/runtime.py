@@ -219,6 +219,7 @@ class HeadlessRuntime:
         exit_browser_after: bool = True,
         notify: bool = False,
         max_queue_time: int | None = None,
+        use_paid_time: bool | None = None,
     ) -> dict[str, Any]:
         self.sync_cloud_settings()
         resolved = [self.task_catalog.resolve_task_id(t) for t in tasks]
@@ -254,7 +255,7 @@ class HeadlessRuntime:
             }
             th = threading.Thread(
                 target=self._run_worker,
-                args=(run_id, resolved, tag, bool(exit_browser_after), max_queue_time),
+                args=(run_id, resolved, tag, bool(exit_browser_after), max_queue_time, use_paid_time),
                 name=f"zzz-runner-{run_id}",
                 daemon=True,
             )
@@ -310,6 +311,7 @@ class HeadlessRuntime:
         account_tag: str,
         exit_after: bool,
         max_queue_time: int | None = None,
+        use_paid_time: bool | None = None,
     ) -> None:
         final_status = "completed"
         final_err = ""
@@ -326,6 +328,7 @@ class HeadlessRuntime:
                 account_tag,
                 stop_event=self._stop_event,
                 max_queue_time=max_queue_time,
+                use_paid_time=use_paid_time,
                 on_quota=_on_quota,
             )
             with self._task_lock:
