@@ -1,0 +1,510 @@
+"""Singleton runtime orchestrating Cloud ZZZ native streaming, QR login, and OneDragon task execution."""
+
+from __future__ import annotations
+
+import collections
+import logging
+import os
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from plugins.headless_server import CloudStreamUnavailableError, PLUGIN_VERSION
+from plugins.headless_server.linux_compat import install_linux_compat
+from plugins.headless_server.native_stream import ZzzNativeCloudClient
+from plugins.headless_server.settings import PluginSettingsStore, sanitize_account_tag
+from plugins.headless_server.task_catalog import ZzzTaskCatalog
+
+logger = logging.getLogger("headless_server.runtime")
+
+
+class LogRingHandler(logging.Handler):
+    """Captures server & OneDragon logs into an in-memory ring buffer with SSE pub/sub."""
+
+    def __init__(self, maxlen: int = 800):
+        super().__init__()
+        self._buf: collections.deque[dict[str, Any]] = collections.deque(maxlen=maxlen)
+        self._lock = threading.RLock()
+        self._seq = 0
+        self._subs: list[tuple[threading.Event, list[dict[str, Any]]]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+        except Exception:
+            msg = record.getMessage()
+        with self._lock:
+            self._seq += 1
+            entry = {
+                "seq": self._seq,
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created)),
+                "level": record.levelname,
+                "logger": record.name,
+                "message": msg,
+            }
+            self._buf.append(entry)
+            for ev, q in list(self._subs):
+                q.append(entry)
+                if len(q) > 400:
+                    del q[: len(q) - 400]
+                ev.set()
+
+    def tail(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._buf)
+            return items[-max(1, int(limit)) :]
+
+    def subscribe(self) -> tuple[threading.Event, list[dict[str, Any]]]:
+        ev = threading.Event()
+        q: list[dict[str, Any]] = []
+        with self._lock:
+            self._subs.append((ev, q))
+        return ev, q
+
+    def unsubscribe(self, pair: tuple[threading.Event, list[dict[str, Any]]]) -> None:
+        with self._lock:
+            try:
+                self._subs.remove(pair)
+            except ValueError:
+                pass
+
+
+class HeadlessRuntime:
+    """Thread-safe runtime backing HeadlessApiService for ZenlessZoneZero-OneDragon."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: str | Path,
+        data_dir: str | Path = "userdata",
+        configs_dir: str | Path = "configs",
+        logs_dir: str | Path = "logs",
+    ):
+        self.repo_root = Path(repo_root).resolve()
+        self.data_dir = Path(data_dir).resolve()
+        self.configs_dir = Path(configs_dir).resolve()
+        self.logs_dir = Path(logs_dir).resolve()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.configs_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+
+        self.settings_store = PluginSettingsStore(self.configs_dir / "headless_server.json")
+        self.task_catalog = ZzzTaskCatalog(self.repo_root, instance_idx=1, group_id="one_dragon")
+        self.task_catalog.ensure_default_group_exists()
+
+        cloud_cfg = (self.settings_store.get().get("cloud") or {})
+        self.cloud_client = ZzzNativeCloudClient(
+            data_dir=self.data_dir,
+            sidecar_url=str(cloud_cfg.get("native_sidecar_url") or ""),
+            sidecar_token=str(cloud_cfg.get("native_sidecar_token") or ""),
+            app_version=str(cloud_cfg.get("app_version") or "3.4.0"),
+            sdk_version=str(cloud_cfg.get("sdk_version") or "6.3.0.25"),
+            client_type=str(cloud_cfg.get("client_type") or "1"),
+            terminal_type=int(cloud_cfg.get("terminal_type") or 1),
+            fps=int(cloud_cfg.get("fps") or 60),
+            bit_rate=int(cloud_cfg.get("bit_rate") or 5120000),
+            resolution=str(cloud_cfg.get("resolution") or "1920x1080"),
+            use_paid_time=bool(cloud_cfg.get("use_paid_time", False)),
+            max_queue_time=int(cloud_cfg.get("max_queue_time") or 120),
+        )
+
+        self.log_handler = LogRingHandler(maxlen=1000)
+        self.log_handler.setFormatter(logging.Formatter("%(message)s"))
+        root_logger = logging.getLogger()
+        if self.log_handler not in root_logger.handlers:
+            root_logger.addHandler(self.log_handler)
+
+        self._task_lock = threading.RLock()
+        self._active_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self.exit_event = threading.Event()
+        self._active_ctx: Any = None
+        self._runs: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
+        self._current_run: dict[str, Any] = {
+            "run_id": "",
+            "status": "idle",
+            "state": "idle",
+            "tasks": [],
+            "current_task": "",
+            "account_tag": "default",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "error": "",
+            "last_error": "",
+            "last_exit_code": None,
+            "last_result": "",
+            "cloud_quota": {},
+        }
+
+    def sync_cloud_settings(self) -> None:
+        cfg = self.settings_store.get().get("cloud") or {}
+        self.cloud_client.update_runtime_config(
+            sidecar_url=str(cfg.get("native_sidecar_url") or ""),
+            sidecar_token=str(cfg.get("native_sidecar_token") or ""),
+            app_version=str(cfg.get("app_version") or "3.4.0"),
+            sdk_version=str(cfg.get("sdk_version") or "6.3.0.25"),
+            client_type=str(cfg.get("client_type") or "1"),
+            terminal_type=int(cfg.get("terminal_type") or 1),
+            fps=int(cfg.get("fps") or 60),
+            bit_rate=int(cfg.get("bit_rate") or 5120000),
+            resolution=str(cfg.get("resolution") or "1920x1080"),
+            use_paid_time=bool(cfg.get("use_paid_time", False)),
+            max_queue_time=int(cfg.get("max_queue_time") or 120),
+        )
+
+    def get_app_version(self) -> str:
+        return PLUGIN_VERSION
+
+    def get_cloud_status(self, account_tag: str | None = None) -> dict[str, Any]:
+        self.sync_cloud_settings()
+        acct = sanitize_account_tag(
+            account_tag or str((self.settings_store.get().get("cloud") or {}).get("account_tag") or "default")
+        )
+        st = self.cloud_client.get_status(acct)
+        quota = st.get("cloud_quota") or {}
+        st["remaining_free_minutes"] = quota.get("free_minutes")
+        st["remaining_paid_minutes"] = quota.get("paid_minutes")
+        return st
+
+    def get_system_info(self) -> dict[str, Any]:
+        self.sync_cloud_settings()
+        acct = str((self.settings_store.get().get("cloud") or {}).get("account_tag") or "default")
+        return {
+            "app": "ZenlessZoneZero-OneDragon",
+            "game_id": "zzz",
+            "version": self.get_app_version(),
+            "plugin_version": PLUGIN_VERSION,
+            "transport_mode": "native",
+            "cloud": self.get_cloud_status(acct),
+            "task": self.get_task_status(),
+        }
+
+    def get_task_status(self) -> dict[str, Any]:
+        with self._task_lock:
+            cur = dict(self._current_run)
+        if cur["started_at"] and not cur["finished_at"]:
+            elapsed = round(max(0.0, time.time() - cur["started_at"]), 1)
+        elif cur["started_at"] and cur["finished_at"]:
+            elapsed = round(max(0.0, cur["finished_at"] - cur["started_at"]), 1)
+        else:
+            elapsed = 0.0
+        cur["elapsed_sec"] = elapsed
+        cur["elapsed_seconds"] = elapsed
+        cur["running"] = cur["status"] in ("queued", "running")
+        cur["last_error"] = cur.get("error") or ""
+        return cur
+
+    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._task_lock:
+            items = list(reversed(self._runs))
+            return items[: max(1, int(limit))]
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._task_lock:
+            if self._current_run.get("run_id") == run_id:
+                return dict(self._current_run)
+            for r in self._runs:
+                if r.get("run_id") == run_id:
+                    return dict(r)
+        return None
+
+    def run_tasks_async(
+        self,
+        tasks: list[str],
+        *,
+        account_tag: str = "default",
+        exit_browser_after: bool = True,
+        notify: bool = False,
+    ) -> dict[str, Any]:
+        self.sync_cloud_settings()
+        resolved = [self.task_catalog.resolve_task_id(t) for t in tasks]
+        default_acct = str((self.settings_store.get().get("cloud") or {}).get("account_tag") or "default")
+        tag = sanitize_account_tag(account_tag or default_acct)
+
+        with self._task_lock:
+            if self._active_thread is not None and self._active_thread.is_alive():
+                return {
+                    "started": False,
+                    "message": "当前已有任务正在运行，请先等待完成或停止后再启动",
+                    **self.get_task_status(),
+                }
+            run_id = f"zzz-{uuid.uuid4().hex[:12]}"
+            self._stop_event.clear()
+            self._current_run = {
+                "run_id": run_id,
+                "status": "running",
+                "state": "running",
+                "tasks": resolved,
+                "task": ",".join(resolved),
+                "current_task": resolved[0] if resolved else "",
+                "account_tag": tag,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "error": "",
+                "last_error": "",
+                "last_exit_code": None,
+                "last_result": "",
+                "cloud_quota": {},
+                "exit_browser_after": bool(exit_browser_after),
+                "notify": bool(notify),
+            }
+            th = threading.Thread(
+                target=self._run_worker,
+                args=(run_id, resolved, tag, bool(exit_browser_after)),
+                name=f"zzz-runner-{run_id}",
+                daemon=True,
+            )
+            self._active_thread = th
+            th.start()
+            return {
+                "started": True,
+                "message": f"已启动任务: {', '.join(resolved)}",
+                "running": True,
+                **dict(self._current_run),
+            }
+
+    def run_tasks_blocking(
+        self,
+        tasks: list[str],
+        *,
+        account_tag: str = "default",
+        exit_browser_after: bool = True,
+        notify: bool = False,
+    ) -> int:
+        res = self.run_tasks_async(
+            tasks,
+            account_tag=account_tag,
+            exit_browser_after=exit_browser_after,
+            notify=notify,
+        )
+        if not res.get("started"):
+            return 1
+        th = self._active_thread
+        if th is not None:
+            th.join()
+        st = self.get_task_status()
+        return 0 if st.get("last_exit_code") == 0 else 1
+
+    def stop_task(self) -> dict[str, Any]:
+        self._stop_event.set()
+        ctx = self._active_ctx
+        if ctx is not None:
+            try:
+                ctx.run_context.stop_running()
+            except Exception as exc:
+                logger.warning("stop_running failed: %s", exc)
+        try:
+            self.cloud_client.stop_stream()
+        except Exception:
+            pass
+        return self.get_task_status()
+
+    def _run_worker(
+        self,
+        run_id: str,
+        tasks: list[str],
+        account_tag: str,
+        exit_after: bool,
+    ) -> None:
+        final_status = "completed"
+        final_err = ""
+        ctx = None
+        try:
+            logger.info("[ZZZ:%s] 开始执行任务 %s (账号=%s)", run_id, tasks, account_tag)
+            start_info = self.cloud_client.start_stream(account_tag, stop_event=self._stop_event)
+            with self._task_lock:
+                self._current_run["cloud_quota"] = dict(start_info.get("cloud_quota") or {})
+
+            if tasks == ["game"]:
+                logger.info("[ZZZ:%s] 云·绝区零已就绪（仅启动模式）", run_id)
+                return
+
+            ctx = self._create_cloud_context()
+            self._active_ctx = ctx
+            ctx.run_context.start_running()
+
+            for tid in tasks:
+                if self._stop_event.is_set():
+                    final_status = "cancelled"
+                    final_err = "任务已手动停止"
+                    break
+                with self._task_lock:
+                    self._current_run["current_task"] = tid
+                logger.info("[ZZZ:%s] 启动 OneDragon 应用: %s", run_id, tid)
+                ok, err = self._execute_single_od_app(ctx, tid)
+                if not ok:
+                    final_status = "cancelled" if self._stop_event.is_set() else "failed"
+                    final_err = err or f"任务 {tid} 执行失败"
+                    logger.error("[ZZZ:%s] 任务 %s 失败: %s", run_id, tid, final_err)
+                    break
+                logger.info("[ZZZ:%s] 任务 %s 执行完成", run_id, tid)
+        except Exception as exc:
+            msg = str(exc)
+            if self._stop_event.is_set():
+                final_status = "cancelled"
+            elif "no_playtime" in msg:
+                final_status = "no_playtime"
+            elif "尚未登录" in msg or "登录态" in msg:
+                final_status = "login_required"
+            else:
+                final_status = "failed"
+            final_err = msg
+            logger.exception("[ZZZ:%s] 运行异常: %s", run_id, msg)
+        finally:
+            self._active_ctx = None
+            if ctx is not None:
+                try:
+                    ctx.run_context.stop_running()
+                except Exception:
+                    pass
+                try:
+                    ctx.after_app_shutdown()
+                except Exception:
+                    pass
+            if exit_after or final_status != "completed":
+                try:
+                    self.cloud_client.stop_stream()
+                except Exception:
+                    pass
+            # Refresh wallet quota after run
+            quota = self.cloud_client.fetch_wallet_quota(account_tag)
+            exit_code = 0 if final_status == "completed" else 1
+            with self._task_lock:
+                self._current_run["status"] = final_status
+                self._current_run["state"] = final_status
+                self._current_run["last_result"] = final_status
+                self._current_run["last_exit_code"] = exit_code
+                self._current_run["exit_code"] = exit_code
+                self._current_run["error"] = final_err
+                self._current_run["last_error"] = final_err
+                self._current_run["finished_at"] = time.time()
+                if quota:
+                    self._current_run["cloud_quota"] = quota
+                self._runs.append(dict(self._current_run))
+            logger.info("[ZZZ:%s] 任务结束 status=%s err=%s", run_id, final_status, final_err)
+
+    def _create_cloud_context(self) -> Any:
+        install_linux_compat()
+        src_dir = str(self.repo_root / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        os.chdir(self.repo_root)
+
+        from plugins.headless_server.cloud_controller import CloudZzzController, patch_open_game_for_cloud
+        from zzz_od.context.zzz_context import ZContext
+
+        patch_open_game_for_cloud()
+        ctx = ZContext()
+        ctx.init()
+
+        cloud_ctrl = CloudZzzController(
+            cloud_client=self.cloud_client,
+            game_config=ctx.game_config,
+            standard_width=ctx.project_config.screen_standard_width,
+            standard_height=ctx.project_config.screen_standard_height,
+        )
+        ctx.controller = cloud_ctrl
+        ctx.init_for_application()
+        return ctx
+
+    def _execute_single_od_app(self, ctx: Any, app_id: str) -> tuple[bool, str]:
+        if app_id == "one_dragon":
+            from zzz_od.application.one_dragon_app.zzz_one_dragon_app import ZOneDragonApp
+
+            app = ZOneDragonApp(ctx)
+            res = app.execute()
+            return bool(res.success), str(res.status or "")
+
+        # Resolve any registered OneDragon application via factory_manager
+        app = ctx.factory_manager.get_application(app_id, ctx.current_instance_idx, "one_dragon")
+        if app is None:
+            return False, f"未在 OneDragon 中找到应用: {app_id}"
+        res = app.execute()
+        return bool(res.success), str(res.status or "")
+
+    # ── Interactive remote input & screenshot helpers ─────────────────────────
+
+    def capture_screenshot_jpeg(self, *, quality: int = 80, max_width: int = 0) -> bytes:
+        return self.cloud_client.fetch_jpeg_frame(quality=quality, max_width=max_width)
+
+    def send_remote_input(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        return self.cloud_client.send_input(cmd)
+
+    def operator_list(self) -> list[str]:
+        return ["click", "drag", "key_press", "type_text", "scroll", "mouse_move_rel"]
+
+    def operator_call(self, method: str, params: dict[str, Any] | None = None) -> tuple[bool, str, Any]:
+        p = params if isinstance(params, dict) else {}
+        m = (method or "").strip().lower()
+        if m == "click":
+            x = int(p.get("x", 960))
+            y = int(p.get("y", 540))
+            btn = str(p.get("button", "left")).lower()
+            res = self.cloud_client.send_input(
+                {"op": "mouse_click", "button": btn, "x": x, "y": y, "has_pos": True, "hold_ms": 40}
+            )
+            return True, f"已点击 ({x}, {y})", res
+        if m == "drag":
+            x1, y1 = int(p.get("x1", 960)), int(p.get("y1", 540))
+            x2, y2 = int(p.get("x2", 960)), int(p.get("y2", 540))
+            steps = max(4, min(30, int(p.get("steps", 10))))
+            self.cloud_client.send_input({"op": "mouse_move", "x": x1, "y": y1})
+            self.cloud_client.send_input({"op": "mouse_down", "button": "left", "x": x1, "y": y1, "has_pos": True})
+            for i in range(1, steps + 1):
+                cx = int(round(x1 + (x2 - x1) * i / steps))
+                cy = int(round(y1 + (y2 - y1) * i / steps))
+                self.cloud_client.send_input({"op": "mouse_move", "x": cx, "y": cy})
+                time.sleep(0.02)
+            res = self.cloud_client.send_input({"op": "mouse_up", "button": "left", "x": x2, "y": y2, "has_pos": True})
+            return True, f"已拖动 ({x1},{y1}) -> ({x2},{y2})", res
+        if m == "key_press":
+            key = str(p.get("key") or "").strip()
+            if not key:
+                return False, "key is required", None
+            key_aliases = {
+                "esc": "Escape",
+                "escape": "Escape",
+                "enter": "Enter",
+                "space": "Space",
+                "tab": "Tab",
+                "backspace": "Backspace",
+            }
+            norm_key = key_aliases.get(key.lower(), key.upper() if len(key) == 1 and key.isalpha() else key)
+            res = self.cloud_client.send_input({"op": "key_press", "key": norm_key, "hold_ms": 50})
+            return True, f"已按键 {norm_key}", res
+        if m == "type_text":
+            text = str(p.get("text") or "")
+            if not text:
+                return False, "text is required", None
+            for ch in text:
+                if "a" <= ch.lower() <= "z":
+                    k = ch.upper()
+                elif "0" <= ch <= "9":
+                    k = ch
+                elif ch == " ":
+                    k = "Space"
+                elif ch in ("-", "."):
+                    k = "Minus" if ch == "-" else "Period"
+                else:
+                    continue
+                self.cloud_client.send_input({"op": "key_press", "key": k, "hold_ms": 30})
+                time.sleep(0.02)
+            return True, f"已输入 {len(text)} 个字符", {"length": len(text)}
+        if m == "scroll":
+            dy = int(p.get("delta_y", p.get("dy", -120)))
+            res = self.cloud_client.send_input({"op": "mouse_wheel", "delta": dy, "ticks": 1})
+            return True, f"已滚动 {dy}", res
+        if m == "mouse_move_rel":
+            dx = float(p.get("dx", 0))
+            dy = float(p.get("dy", 0))
+            res = self.cloud_client.send_input({"op": "mouse_move_rel", "dx": dx, "dy": dy})
+            return True, f"已相对移动 ({dx}, {dy})", res
+        return False, f"不支持的远程操作: {method}", None
+
+    def shutdown(self) -> None:
+        self.exit_event.set()
+        self.stop_task()
+        self.cloud_client.stop_stream()

@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>绝区零一条龙 · 原生云游戏控制台</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --elevated: #1e293b;
+      --border: rgba(148, 163, 184, 0.2);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 700; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.4); }
+    .badge.warn { color: var(--warn); border-color: rgba(251,191,36,.4); }
+    .badge.err { color: var(--err); border-color: rgba(248,113,113,.4); }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    input, select, textarea {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
+    button {
+      background: var(--elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: .15s;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #082f49; border-color: var(--accent); font-weight: 600; }
+    button.ok { background: var(--ok); color: #052e16; border-color: var(--ok); font-weight: 600; }
+    button.danger { background: rgba(248,113,113,.15); color: var(--err); border-color: rgba(248,113,113,.4); }
+    main {
+      display: grid;
+      grid-template-columns: minmax(360px, 1.15fr) minmax(380px, 1fr);
+      gap: 14px;
+      padding: 14px 18px;
+      max-width: 1680px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1080px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .preview-box {
+      position: relative;
+      background: #020617;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      aspect-ratio: 16 / 9;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+    .preview-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      cursor: crosshair;
+      display: block;
+    }
+    .preview-placeholder { color: var(--muted); text-align: center; padding: 24px; line-height: 1.6; }
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
+    .tabs button.active { background: rgba(56,189,248,.16); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .panel { display: none; flex-direction: column; gap: 10px; }
+    .panel.active { display: flex; }
+    .task-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px; max-height: 310px; overflow-y: auto; }
+    .task-item {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .task-item .title { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; }
+    .task-item .desc { font-size: 11px; color: var(--muted); line-height: 1.35; }
+    .qr-wrap { display: flex; align-items: center; gap: 14px; background: var(--elevated); padding: 12px; border-radius: 10px; }
+    .qr-wrap img { width: 156px; height: 156px; background: #fff; border-radius: 8px; padding: 6px; object-fit: contain; }
+    .log-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      height: 380px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .log-ERROR { color: var(--err); }
+    .log-WARNING { color: var(--warn); }
+    .log-DEBUG { color: #64748b; }
+    .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; }
+    .kv-item { background: var(--elevated); border-radius: 8px; padding: 8px 10px; }
+    .kv-item .k { font-size: 11px; color: var(--muted); }
+    .kv-item .v { font-weight: 600; margin-top: 2px; font-family: ui-monospace, monospace; }
+    .cfg-list { display: flex; flex-direction: column; gap: 8px; max-height: 410px; overflow-y: auto; padding-right: 2px; }
+    .cfg-section {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-top: 6px;
+      padding-left: 4px;
+      letter-spacing: 0.03em;
+    }
+    .cfg-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--elevated);
+      padding: 8px 10px;
+      border-radius: 8px;
+    }
+    .cfg-row.col { flex-direction: column; align-items: stretch; }
+    .cfg-row label { flex: 1; font-size: 12px; font-weight: 500; }
+    .cfg-row small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; font-weight: 400; }
+    #toast {
+      position: fixed; right: 16px; bottom: 16px; max-width: 400px;
+      background: #0f172a; border: 1px solid var(--accent); color: var(--text);
+      padding: 10px 14px; border-radius: 10px; display: none; z-index: 99;
+      box-shadow: 0 10px 30px rgba(0,0,0,.45);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>绝区零一条龙 · 原生云游戏控制台</h1>
+      <span id="badgeVer" class="badge">v-</span>
+      <span class="badge ok">原生 WebRTC 模式</span>
+      <span id="badgeCloud" class="badge">云游戏空闲</span>
+      <span id="badgeTask" class="badge">任务空闲</span>
+    </div>
+    <div class="toolbar">
+      <span id="authToolbar" class="row">
+        <input id="tokenInput" type="password" placeholder="Access Token (可选)" style="width:170px" />
+        <button onclick="saveToken()">校验令牌</button>
+      </span>
+      <button onclick="refreshAll({ reloadMeta: true })">刷新状态</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 左侧：实时画面与交互控制 -->
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="row">
+          <button class="ok" onclick="startCloud()">启动云·绝区零</button>
+          <button class="danger" onclick="stopCloud()">离开/断开</button>
+          <button onclick="refreshPreview(true)">手动刷新画面</button>
+        </div>
+        <label class="row" style="font-size:12px; color:var(--muted); cursor:pointer;">
+          <input id="autoPreview" type="checkbox" checked /> 自动预览 (2s)
+        </label>
+      </div>
+
+      <div class="preview-box" id="previewBox">
+        <img id="previewImg" alt="云·绝区零实时画面" style="display:none" />
+        <div id="previewEmpty" class="preview-placeholder">
+          点击「启动云·绝区零」或运行任意任务后，此处将显示 1920×1080 实时画面。<br />
+          支持在画面上直接左键点击、按住拖动与下方快捷键交互。
+        </div>
+      </div>
+
+      <div class="row">
+        <input id="typeInput" placeholder="向云游戏发送英文/数字文本..." style="flex:1; min-width:160px" />
+        <button onclick="sendText()">输入文本</button>
+        <button onclick="sendKey('Enter')">Enter</button>
+        <button onclick="sendKey('Escape')">Esc</button>
+        <button onclick="sendKey('Space')">Space</button>
+        <button onclick="sendKey('F')">F</button>
+      </div>
+
+      <div class="kv">
+        <div class="kv-item"><div class="k">云游戏状态</div><div id="kvState" class="v">-</div></div>
+        <div class="kv-item"><div class="k">登录状态 / AID</div><div id="kvLogin" class="v">-</div></div>
+        <div class="kv-item"><div class="k">剩余时长 (免费 / 邦邦点)</div><div id="kvTime" class="v">-</div></div>
+        <div class="kv-item"><div class="k">当前任务 / 耗时</div><div id="kvTask" class="v">-</div></div>
+      </div>
+    </section>
+
+    <!-- 右侧：中文功能分页 -->
+    <section class="card">
+      <div class="tabs">
+        <button class="active" data-tab="login" onclick="switchTab('login', this)">扫码登录</button>
+        <button data-tab="tasks" onclick="switchTab('tasks', this)">任务执行</button>
+        <button data-tab="config" onclick="switchTab('config', this)">任务配置</button>
+        <button data-tab="settings" onclick="switchTab('settings', this)">云游戏设置</button>
+        <button data-tab="logs" onclick="switchTab('logs', this)">实时日志</button>
+      </div>
+
+      <!-- Tab 1: 扫码登录 -->
+      <div id="tab-login" class="panel active">
+        <div class="row">
+          <input id="accountTag" value="default" placeholder="账号标签 account_tag" style="width:140px" />
+          <button class="primary" onclick="startQrLogin()">获取米游社二维码</button>
+          <button onclick="refreshQr()">刷新二维码</button>
+          <button onclick="pollLoginStatus()">检查登录态</button>
+          <button class="danger" onclick="logoutAccount()">清除登录态</button>
+        </div>
+
+        <div class="qr-wrap">
+          <img id="qrImg" alt="米游社扫码登录" style="display:none" />
+          <div style="flex:1; display:flex; flex-direction:column; gap:6px;">
+            <div id="qrStatusText" style="font-weight:600">尚未获取二维码</div>
+            <div style="color:var(--muted); font-size:12px; line-height:1.5">
+              使用手机「米游社 APP」扫描二维码并确认，无需启动任何浏览器。<br />
+              登录凭证将自动持久化到对应 <code>account_tag</code> 账号文件中。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: 任务执行 -->
+      <div id="tab-tasks" class="panel">
+        <div class="row">
+          <button class="ok" onclick="runSingle('one_dragon')">一键运行一条龙</button>
+          <button class="primary" onclick="runSelectedTasks()">运行已勾选任务</button>
+          <button class="danger" onclick="stopTask()">停止任务</button>
+          <label class="row" style="font-size:12px; color:var(--muted)">
+            <input id="exitAfter" type="checkbox" checked /> 完成后自动离开云游戏
+          </label>
+        </div>
+        <div id="taskList" class="task-list"></div>
+        <div style="border-top:1px solid var(--border); padding-top:8px">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px">
+            <strong style="font-size:12px">近期运行记录</strong>
+            <button onclick="loadRuns()">刷新记录</button>
+          </div>
+          <div id="runsList" style="font-size:11px; color:var(--muted); max-height:110px; overflow-y:auto"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: 中文任务配置（参考 m7a 结构） -->
+      <div id="tab-config" class="panel">
+        <div class="row">
+          <select id="cfgTaskSelect" onchange="loadTaskConfig()" style="flex:1; min-width:180px"></select>
+          <button class="primary" onclick="saveTaskConfig()">保存配置</button>
+          <button onclick="resetTaskConfig()">恢复默认</button>
+        </div>
+        <div id="cfgFields" class="cfg-list"></div>
+      </div>
+
+      <!-- Tab 4: 云游戏与协议参数设置 -->
+      <div id="tab-settings" class="panel">
+        <div class="cfg-row">
+          <label>云·绝区零客户端版本号 (app_version)<small>大版本更新时若调度接口提示版本过低，可在此直接修改，无需改代码</small></label>
+          <input id="setAppVersion" value="3.4.0" style="width:120px" />
+        </div>
+        <div class="cfg-row">
+          <label>hoyo_rtc SDK 版本号 (sdk_version)<small>默认 6.3.0.25，与云·绝区零 PC 端保持一致</small></label>
+          <input id="setSdkVersion" value="6.3.0.25" style="width:120px" />
+        </div>
+        <div class="cfg-row">
+          <label>视频帧率 (FPS)<small>建议 60 或 30</small></label>
+          <select id="setFps" style="width:120px">
+            <option value="60">60 FPS</option>
+            <option value="30">30 FPS</option>
+          </select>
+        </div>
+        <div class="cfg-row">
+          <label>最大排队等待时长（秒）<small>超过该时间将自动退队避免长时间阻塞</small></label>
+          <input id="setMaxQueue" type="number" min="15" max="1800" value="120" style="width:120px" />
+        </div>
+        <div class="cfg-row">
+          <label>排队时自动使用付费/邦邦点通道<small>仅在免费队列拥挤且账户存在邦邦点或畅玩卡时生效</small></label>
+          <input id="setPaidTime" type="checkbox" />
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveSettings()">保存云游戏设置</button>
+        </div>
+      </div>
+
+      <!-- Tab 5: 实时日志 -->
+      <div id="tab-logs" class="panel">
+        <div class="row" style="justify-content:space-between">
+          <span style="color:var(--muted)">实时 SSE 日志流</span>
+          <div class="row">
+            <button onclick="connectLogs()">重连日志流</button>
+            <button onclick="clearLogs()">清屏</button>
+          </div>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <script>
+    const TOKEN_KEY = 'zzz_access_token';
+    const IS_CGM_PROXIED = Boolean(window.__CGM_PROXIED__);
+    let es = null;
+    let tasksCache = [];
+    let currentCfgSchema = null;
+    let dragStart = null;
+    let previewBusy = false;
+    let initialMetaLoaded = false;
+    let qrPollTimer = null;
+
+    function getToken() {
+      if (IS_CGM_PROXIED) return '';
+      return localStorage.getItem(TOKEN_KEY) || '';
+    }
+    function toast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.borderColor = isErr ? 'var(--err)' : 'var(--accent)';
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+      const tok = getToken();
+      if (tok) headers['Authorization'] = 'Bearer ' + tok;
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({ success: false, message: 'HTTP ' + res.status }));
+      if (!res.ok || data.success === false) {
+        throw new Error(data.message || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function withToken(url) {
+      const tok = getToken();
+      if (!tok) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tok);
+    }
+
+    async function saveToken() {
+      localStorage.setItem(TOKEN_KEY, document.getElementById('tokenInput').value.trim());
+      try {
+        await api('/api/auth', { method: 'POST', body: JSON.stringify({ token: getToken() }) });
+        toast('令牌校验通过');
+        refreshAll({ reloadMeta: true });
+        connectLogs();
+      } catch (e) {
+        toast('令牌校验失败: ' + e.message, true);
+      }
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + id).classList.add('active');
+      if (id === 'config' && !currentCfgSchema) loadTaskConfig();
+      if (id === 'tasks') loadRuns();
+    }
+
+    async function refreshAll(opts = {}) {
+      const reloadMeta = Boolean(opts.reloadMeta);
+      try {
+        const info = (await api('/api/app/system-info')).data;
+        document.getElementById('badgeVer').textContent = 'ZZZ v' + (info.version || '-');
+
+        const cloud = info.cloud || {};
+        const cBadge = document.getElementById('badgeCloud');
+        cBadge.textContent = cloud.connected ? '云游戏推流中' : (cloud.logged_in ? '已登录 (待机)' : '未登录');
+        cBadge.className = 'badge ' + (cloud.connected ? 'ok' : (cloud.logged_in ? 'warn' : ''));
+        document.getElementById('kvState').textContent = cloud.state || 'idle';
+        document.getElementById('kvLogin').textContent = (cloud.logged_in ? '已登录' : '未登录') + (cloud.aid ? ' / ' + cloud.aid : '');
+        const quota = cloud.cloud_quota || {};
+        const freeT = quota.free_minutes ?? cloud.remaining_free_minutes ?? '-';
+        const paidT = quota.paid_minutes ?? cloud.remaining_paid_minutes ?? '-';
+        document.getElementById('kvTime').textContent = quota.has_play_card
+          ? `畅玩卡有效 (${freeT}m / ${paidT}m)`
+          : `${freeT}m / ${paidT}m`;
+
+        const task = info.task || {};
+        const tBadge = document.getElementById('badgeTask');
+        tBadge.textContent = task.running ? ('运行中: ' + task.current_task) : '任务空闲';
+        tBadge.className = 'badge ' + (task.running ? 'warn' : 'ok');
+        document.getElementById('kvTask').textContent = task.running
+          ? `${task.current_task} (${task.elapsed_seconds ?? 0}s)`
+          : (task.last_error ? '失败: ' + task.last_error.slice(0, 28) : '空闲');
+
+        if (!initialMetaLoaded || reloadMeta) {
+          await loadTasks();
+          await loadSettings();
+          initialMetaLoaded = true;
+        }
+      } catch (e) {
+        toast('获取状态失败: ' + e.message, true);
+      }
+    }
+
+    async function loadTasks() {
+      const existingChecks = document.querySelectorAll('.task-chk');
+      const prevChecked = existingChecks.length > 0
+        ? new Set(Array.from(document.querySelectorAll('.task-chk:checked')).map(el => el.value))
+        : null;
+      const list = (await api('/api/tasks')).data || [];
+      tasksCache = list;
+      const box = document.getElementById('taskList');
+      box.innerHTML = '';
+      const sel = document.getElementById('cfgTaskSelect');
+      const prevSel = sel.value || 'one_dragon';
+      sel.innerHTML = '';
+      for (const t of list) {
+        const isChecked = prevChecked ? prevChecked.has(t.id) : (t.id === 'one_dragon');
+        const div = document.createElement('div');
+        div.className = 'task-item';
+        div.innerHTML = `
+          <div class="title">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" class="task-chk" value="${t.id}" ${isChecked ? 'checked' : ''} />
+              <span>${t.name}</span>
+            </label>
+            <button style="padding:2px 8px;font-size:11px" onclick="runSingle('${t.id}')">运行</button>
+          </div>
+          <div class="desc">${t.group} · ${t.description || t.id}</div>
+        `;
+        box.appendChild(div);
+        if (t.config_count > 0) {
+          const opt = document.createElement('option');
+          opt.value = t.id;
+          opt.textContent = `${t.name} (${t.group})`;
+          sel.appendChild(opt);
+        }
+      }
+      if (sel.querySelector(`option[value="${prevSel}"]`)) sel.value = prevSel;
+    }
+
+    async function loadRuns() {
+      try {
+        const runs = (await api('/api/runs?limit=10')).data || [];
+        const el = document.getElementById('runsList');
+        if (!runs.length) { el.textContent = '暂无运行记录'; return; }
+        el.innerHTML = runs.map(r =>
+          `<div style="padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)">
+            <b>${r.run_id || '-'}</b> · ${r.task || (r.tasks || []).join(',')} · ${r.status || '-'}
+            ${r.error ? ' · ' + r.error : ''}
+          </div>`
+        ).join('');
+      } catch (_) {}
+    }
+
+    async function loadTaskConfig() {
+      const tid = document.getElementById('cfgTaskSelect').value;
+      if (!tid) return;
+      try {
+        const data = (await api('/api/tasks/' + encodeURIComponent(tid) + '/config')).data;
+        currentCfgSchema = data;
+        const container = document.getElementById('cfgFields');
+        container.innerHTML = '';
+        let lastSection = '';
+        for (const f of data.fields || []) {
+          if (f.section && f.section !== lastSection) {
+            lastSection = f.section;
+            const sec = document.createElement('div');
+            sec.className = 'cfg-section';
+            sec.textContent = f.section;
+            container.appendChild(sec);
+          }
+          const isBlock = (f.kind === 'json' || f.kind === 'list' || f.type === 'object' || f.type === 'array');
+          const row = document.createElement('div');
+          row.className = 'cfg-row' + (isBlock ? ' col' : '');
+
+          const lbl = document.createElement('label');
+          lbl.innerHTML = `${f.label || f.title}<small>${f.description || f.key}</small>`;
+
+          let input;
+          if (f.kind === 'boolean' || f.type === 'boolean') {
+            input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = Boolean(f.value);
+          } else if (f.kind === 'select' && Array.isArray(f.options)) {
+            input = document.createElement('select');
+            input.style.minWidth = '160px';
+            const labels = f.option_labels || {};
+            for (const optVal of f.options) {
+              const opt = document.createElement('option');
+              opt.value = String(optVal);
+              opt.textContent = labels[String(optVal)] || String(optVal);
+              if (String(optVal) === String(f.value)) opt.selected = true;
+              input.appendChild(opt);
+            }
+          } else if (f.kind === 'integer' || f.type === 'integer' || f.type === 'number') {
+            input = document.createElement('input');
+            input.type = 'number';
+            if (f.minimum !== undefined) input.min = f.minimum;
+            if (f.maximum !== undefined) input.max = f.maximum;
+            input.value = f.value ?? '';
+            input.style.width = '120px';
+          } else if (f.kind === 'list') {
+            input = document.createElement('textarea');
+            input.rows = 3;
+            input.placeholder = '每行一个条目';
+            input.value = Array.isArray(f.value) ? f.value.join('\n') : String(f.value || '');
+          } else if (isBlock) {
+            input = document.createElement('textarea');
+            input.rows = 6;
+            input.value = JSON.stringify(f.value ?? (f.type === 'array' ? [] : {}), null, 2);
+          } else {
+            input = document.createElement('input');
+            input.type = f.secret ? 'password' : 'text';
+            input.value = f.value ?? '';
+            input.style.width = '180px';
+          }
+          input.dataset.key = f.key;
+          input.dataset.kind = f.kind || f.type;
+          input.dataset.type = f.type || 'string';
+          row.appendChild(lbl);
+          row.appendChild(input);
+          container.appendChild(row);
+        }
+      } catch (e) {
+        toast('读取任务配置失败: ' + e.message, true);
+      }
+    }
+
+    async function saveTaskConfig() {
+      const tid = document.getElementById('cfgTaskSelect').value;
+      if (!tid) return;
+      const updates = {};
+      for (const el of document.querySelectorAll('#cfgFields [data-key]')) {
+        const k = el.dataset.key;
+        const kind = el.dataset.kind;
+        const t = el.dataset.type;
+        if (t === 'boolean' || kind === 'boolean') {
+          updates[k] = el.checked;
+        } else if (t === 'integer') {
+          updates[k] = parseInt(el.value, 10);
+        } else if (t === 'number') {
+          updates[k] = parseFloat(el.value);
+        } else if (kind === 'list') {
+          updates[k] = el.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        } else if (kind === 'json' || t === 'object' || t === 'array') {
+          try { updates[k] = JSON.parse(el.value); } catch (_) { toast('JSON 格式错误: ' + k, true); return; }
+        } else {
+          updates[k] = el.value;
+        }
+      }
+      try {
+        const r = await api('/api/tasks/' + encodeURIComponent(tid) + '/config', {
+          method: 'PUT',
+          body: JSON.stringify(updates)
+        });
+        toast(r.message || '任务配置已保存');
+      } catch (e) {
+        toast('保存失败: ' + e.message, true);
+      }
+    }
+
+    async function resetTaskConfig() {
+      const tid = document.getElementById('cfgTaskSelect').value;
+      if (!tid) return;
+      try {
+        await api('/api/tasks/' + encodeURIComponent(tid) + '/config/reset', { method: 'POST', body: '{}' });
+        toast('已恢复默认配置');
+        loadTaskConfig();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function loadSettings() {
+      try {
+        const s = (await api('/api/settings')).data || {};
+        const c = s.cloud || {};
+        document.getElementById('accountTag').value = c.account_tag || 'default';
+        document.getElementById('setAppVersion').value = c.app_version || '3.4.0';
+        document.getElementById('setSdkVersion').value = c.sdk_version || '6.3.0.25';
+        document.getElementById('setFps').value = String(c.fps || 60);
+        document.getElementById('setMaxQueue').value = String(c.max_queue_time || 120);
+        document.getElementById('setPaidTime').checked = Boolean(c.use_paid_time);
+      } catch (_) {}
+    }
+
+    async function saveSettings() {
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            cloud: {
+              account_tag: document.getElementById('accountTag').value.trim() || 'default',
+              app_version: document.getElementById('setAppVersion').value.trim() || '3.4.0',
+              sdk_version: document.getElementById('setSdkVersion').value.trim() || '6.3.0.25',
+              fps: parseInt(document.getElementById('setFps').value, 10) || 60,
+              max_queue_time: parseInt(document.getElementById('setMaxQueue').value, 10) || 120,
+              use_paid_time: document.getElementById('setPaidTime').checked,
+            }
+          })
+        });
+        toast('云游戏设置已保存');
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function startCloud() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        toast('正在调度云·绝区零原生流，请稍候...');
+        await api('/api/cloudgame/start', { method: 'POST', body: JSON.stringify({ account_tag: tag }) });
+        toast('云·绝区零已就绪');
+        refreshAll();
+        refreshPreview(true);
+      } catch (e) { toast(e.message, true); }
+    }
+    async function stopCloud() {
+      try {
+        await api('/api/cloudgame/stop', { method: 'POST', body: '{}' });
+        toast('已离开云·绝区零');
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function startQrLogin() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        const r = await api('/api/cloudgame/login/qrcode/start', { method: 'POST', body: JSON.stringify({ account_tag: tag }) });
+        toast(r.message);
+        updateQrUi(r.data);
+        startQrAutoPoll();
+      } catch (e) { toast(e.message, true); }
+    }
+    async function refreshQr() {
+      return startQrLogin();
+    }
+    async function pollLoginStatus() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        const r = await api('/api/cloudgame/login/status?account_tag=' + encodeURIComponent(tag));
+        updateQrUi(r.data);
+        if (r.data && (r.data.logged_in || r.data.qr_expired)) {
+          stopQrAutoPoll();
+          if (r.data.logged_in) {
+            toast('扫码登录成功！');
+            refreshAll();
+          }
+        }
+      } catch (e) { toast(e.message, true); }
+    }
+    async function logoutAccount() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        const r = await api('/api/cloudgame/session/logout', { method: 'POST', body: JSON.stringify({ account_tag: tag }) });
+        toast(r.message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+    function startQrAutoPoll() {
+      stopQrAutoPoll();
+      qrPollTimer = setInterval(pollLoginStatus, 2500);
+    }
+    function stopQrAutoPoll() {
+      if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+    }
+    function updateQrUi(d) {
+      if (!d) return;
+      document.getElementById('qrStatusText').textContent = d.logged_in
+        ? `已登录 (AID: ${d.aid || '-'})`
+        : (d.qr_scanned ? '已扫码，请在手机米游社上点击确认登录'
+          : (d.qr_expired ? '二维码已过期，请点击刷新' : '请使用米游社 APP 扫描左侧二维码'));
+      const img = document.getElementById('qrImg');
+      if (d.qr_available && !d.logged_in) {
+        img.src = withToken('/api/cloudgame/qrcode?t=' + Date.now());
+        img.style.display = 'block';
+      } else if (d.logged_in) {
+        img.style.display = 'none';
+      }
+    }
+
+    async function runSelectedTasks() {
+      const selected = Array.from(document.querySelectorAll('.task-chk:checked')).map(el => el.value);
+      if (!selected.length) { toast('请至少勾选一个任务', true); return; }
+      try {
+        const r = await api('/api/task/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            tasks: selected,
+            account_tag: document.getElementById('accountTag').value.trim() || 'default',
+            exit_browser_after: document.getElementById('exitAfter').checked,
+          })
+        });
+        toast(r.message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+    async function runSingle(taskId) {
+      try {
+        const r = await api('/api/task/single', {
+          method: 'POST',
+          body: JSON.stringify({
+            task: taskId,
+            account_tag: document.getElementById('accountTag').value.trim() || 'default',
+            exit_browser_after: document.getElementById('exitAfter').checked,
+          })
+        });
+        toast(r.message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+    async function stopTask() {
+      try {
+        toast((await api('/api/task/stop', { method: 'POST', body: '{}' })).message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function refreshPreview(force = false) {
+      if (previewBusy || (!force && !document.getElementById('autoPreview').checked)) return;
+      previewBusy = true;
+      try {
+        const img = document.getElementById('previewImg');
+        const empty = document.getElementById('previewEmpty');
+        const url = withToken('/api/backend/screenshot?quality=70&width=1280&t=' + Date.now());
+        const res = await fetch(url);
+        if (!res.ok) {
+          img.style.display = 'none';
+          empty.style.display = 'block';
+          return;
+        }
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const old = img.dataset.objUrl;
+        img.src = objUrl;
+        img.dataset.objUrl = objUrl;
+        if (old) URL.revokeObjectURL(old);
+        img.style.display = 'block';
+        empty.style.display = 'none';
+      } catch (_) {
+      } finally {
+        previewBusy = false;
+      }
+    }
+
+    function mapToViewport(evt) {
+      const img = document.getElementById('previewImg');
+      const rect = img.getBoundingClientRect();
+      const rx = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
+      const ry = Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height));
+      return { x: Math.round(rx * 1920), y: Math.round(ry * 1080) };
+    }
+
+    const previewImg = document.getElementById('previewImg');
+    previewImg.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      dragStart = mapToViewport(e);
+    });
+    previewImg.addEventListener('mouseup', async (e) => {
+      if (!dragStart) return;
+      const end = mapToViewport(e);
+      const start = dragStart;
+      dragStart = null;
+      const dist = Math.hypot(end.x - start.x, end.y - start.y);
+      try {
+        if (dist >= 12) {
+          await api('/api/operator/call', {
+            method: 'POST',
+            body: JSON.stringify({ method: 'drag', params: { x1: start.x, y1: start.y, x2: end.x, y2: end.y } })
+          });
+        } else {
+          await api('/api/operator/call', { method: 'POST', body: JSON.stringify({ method: 'click', params: end }) });
+        }
+        setTimeout(() => refreshPreview(true), 250);
+      } catch (err) { toast(err.message, true); }
+    });
+
+    async function sendKey(key) {
+      try {
+        await api('/api/operator/call', { method: 'POST', body: JSON.stringify({ method: 'key_press', params: { key } }) });
+        setTimeout(() => refreshPreview(true), 250);
+      } catch (e) { toast(e.message, true); }
+    }
+    async function sendText() {
+      const text = document.getElementById('typeInput').value;
+      if (!text) return;
+      try {
+        await api('/api/operator/call', { method: 'POST', body: JSON.stringify({ method: 'type_text', params: { text } }) });
+        document.getElementById('typeInput').value = '';
+        setTimeout(() => refreshPreview(true), 250);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    function connectLogs() {
+      if (es) { es.close(); es = null; }
+      const box = document.getElementById('logBox');
+      es = new EventSource(withToken('/api/backend/logs/stream'));
+      es.onmessage = (evt) => {
+        try {
+          const item = JSON.parse(evt.data);
+          const line = document.createElement('div');
+          line.className = 'log-' + (item.level || 'INFO');
+          line.textContent = `[${item.ts || ''}] [${item.level || 'INFO'}] ${item.message || ''}`;
+          box.appendChild(line);
+          if (box.childNodes.length > 400) box.removeChild(box.firstChild);
+          box.scrollTop = box.scrollHeight;
+        } catch (_) {}
+      };
+    }
+    function clearLogs() {
+      document.getElementById('logBox').innerHTML = '';
+    }
+
+    if (IS_CGM_PROXIED) {
+      document.getElementById('authToolbar').style.display = 'none';
+    } else {
+      document.getElementById('tokenInput').value = getToken();
+    }
+    refreshAll({ reloadMeta: true });
+    connectLogs();
+    setInterval(() => refreshAll({ reloadMeta: false }), 5000);
+    setInterval(() => refreshPreview(false), 2000);
+  </script>
+</body>
+</html>

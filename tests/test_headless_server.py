@@ -1,0 +1,338 @@
+"""Unit tests for ZenlessZoneZero-OneDragon zero-invasion headless cloud server."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_string(field_num: int, text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(raw)) + raw
+
+
+def _pb_varint(field_num: int, value: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(value)
+
+
+def _pb_bytes(field_num: int, raw: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(raw)) + raw
+
+
+def test_linux_compat_installs_win32_shims() -> None:
+    from plugins.headless_server.linux_compat import install_linux_compat
+
+    install_linux_compat()
+    if sys.platform != "win32":
+        import ctypes
+        import win32api
+        import win32gui
+
+        assert hasattr(ctypes, "windll")
+        assert hasattr(win32gui, "FindWindow")
+        assert hasattr(win32api, "GetSystemMetrics")
+
+
+def test_native_stream_signing_protobuf_and_wallet() -> None:
+    from plugins.headless_server.native_stream import (
+        NAP_DISPATCHER_APP_KEY,
+        decode_ping_servers,
+        decode_sdk_start_game_params,
+        parse_wallet_to_cloud_quota,
+        sign_mihoyo_hmac,
+    )
+
+    sig = sign_mihoyo_hmac({"biz_key": "nap_cn", "ticket": "abc"}, NAP_DISPATCHER_APP_KEY)
+    assert len(sig) == 64
+    assert sig == sign_mihoyo_hmac({"ticket": "abc", "biz_key": "nap_cn"}, NAP_DISPATCHER_APP_KEY)
+
+    # Protobuf SDKStartGameParams decoding (miHoYo field numbers 1..18)
+    pb_sdk = (
+        _pb_string(1, "sid_999")
+        + _pb_string(2, "ca_1")
+        + _pb_string(3, "pod_42")
+        + _pb_string(4, "tok_test_123")
+        + _pb_string(8, "10.0.0.1")
+        + _pb_varint(9, 45678)
+        + _pb_string(11, "wss://example.mihoyo.com:12345/rtc")
+        + _pb_string(14, "wss://rmq.example.mihoyo.com/ctrl")
+        + _pb_string(15, "wss://rmq2.example.mihoyo.com/ctrl")
+    )
+    decoded = decode_sdk_start_game_params(base64.b64encode(pb_sdk).decode("ascii"))
+    assert decoded["token"] == "tok_test_123"
+    assert decoded["game_server_wss_url"] == "wss://example.mihoyo.com:12345/rtc"
+    assert decoded["sid"] == "sid_999"
+    assert decoded["pod_id"] == "pod_42"
+    assert decoded["game_svr_addr"] == "10.0.0.1"
+    assert decoded["rtc_udp_port"] == 45678
+    assert decoded["game_control_channel_url"] == "wss://rmq.example.mihoyo.com/ctrl"
+    assert decoded["additional_control_channel_urls"] == ["wss://rmq2.example.mihoyo.com/ctrl"]
+
+    # Protobuf ping server list decoding
+    srv_msg = (
+        _pb_varint(1, 7)
+        + _pb_string(2, "1.2.3.4:9000")
+        + _pb_string(3, "上海")
+        + _pb_string(4, "cn-sh")
+        + _pb_string(7, "node_sh")
+    )
+    servers = decode_ping_servers(base64.b64encode(_pb_bytes(1, srv_msg)).decode("ascii"))
+    assert len(servers) == 1
+    assert servers[0]["ping_server_id"] == 7
+    assert servers[0]["node_id"] == "node_sh"
+
+    # Wallet quota parsing
+    q = parse_wallet_to_cloud_quota(
+        {
+            "free_time": {"free_time": "180"},
+            "coin": {"coin_num": "500"},
+            "play_card": {"short_msg": "有效"},
+        }
+    )
+    assert q["free_minutes"] == 180
+    assert q["coin_num"] == 500
+    assert q["paid_minutes"] == 50
+    assert q["has_play_card"] is True
+    assert q["exhausted"] is False
+
+    q_empty = parse_wallet_to_cloud_quota({"free_time": {"free_time": "0"}, "coin": {"coin_num": "0"}})
+    assert q_empty["total_minutes"] == 0
+    assert q_empty["exhausted"] is True
+
+
+def test_session_store_roundtrip(tmp_path: Path) -> None:
+    from plugins.headless_server.native_stream import ZzzCloudSessionCreds, ZzzNativeSessionStore
+
+    store = ZzzNativeSessionStore(tmp_path)
+    creds = ZzzCloudSessionCreds(
+        account_tag="user 01!",
+        aid="123456",
+        open_id="123456",
+        combo_token="secret_combo",
+        device_id="dev-uuid",
+    )
+    store.save(creds)
+    loaded = store.load("user 01!")
+    assert loaded is not None
+    assert loaded.aid == "123456"
+    assert loaded.combo_token == "secret_combo"
+    assert loaded.is_valid()
+    assert store.delete("user 01!") is True
+    assert store.load("user 01!") is None
+
+
+def test_task_catalog_chinese_config_crud(tmp_path: Path) -> None:
+    from plugins.headless_server.task_catalog import ZzzTaskCatalog
+
+    cat = ZzzTaskCatalog(tmp_path)
+    cat.ensure_default_group_exists()
+
+    tasks = cat.list_tasks()
+    ids = [t["id"] for t in tasks]
+    assert "one_dragon" in ids
+    assert "charge_plan" in ids
+    assert "suibian_temple" in ids
+    assert all(t["name"] and t["group"] for t in tasks)
+
+    # Toggle one_dragon subapp
+    od_cfg = cat.get_task_config("one_dragon")
+    assert od_cfg["name"] == "一条龙"
+    assert od_cfg["values"]["enable_daily_signin"] is True
+    assert od_cfg["values"]["enable_lost_void"] is False
+
+    updated_od = cat.update_task_config("one_dragon", {"enable_lost_void": True, "enable_email": False})
+    assert updated_od["values"]["enable_lost_void"] is True
+    assert updated_od["values"]["enable_email"] is False
+
+    # Update charge_plan and reset
+    cp = cat.update_task_config(
+        "charge_plan",
+        {"loop": False, "restore_charge": "使用储蓄电量", "double_reward": True},
+    )
+    assert cp["values"]["loop"] is False
+    assert cp["values"]["restore_charge"] == "使用储蓄电量"
+    assert cp["values"]["double_reward"] is True
+
+    cp_reset = cat.reset_task_config("charge_plan")
+    assert cp_reset["values"]["loop"] is True
+    assert cp_reset["values"]["restore_charge"] == "不使用"
+
+    # Redemption codes
+    rc = cat.update_task_config("redemption_code", {"codes": ["ZZZFREE100", "ZENLESSGIFT"]})
+    assert rc["values"]["codes"] == ["ZZZFREE100", "ZENLESSGIFT"]
+
+
+def test_cloud_controller_rgb_screenshot_and_inputs() -> None:
+    import numpy as np
+
+    from plugins.headless_server.linux_compat import install_linux_compat
+
+    install_linux_compat()
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+
+    from plugins.headless_server.cloud_controller import CloudZzzController
+
+    sent: list[dict] = []
+
+    class _FakeCloudClient:
+        def is_stream_active(self) -> bool:
+            return True
+
+        def fetch_bgr_frame(self, *, timeout_ms: int = 3000):
+            # 1920x1080 image in BGR: B=10, G=20, R=200
+            arr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            arr[:, :, 0] = 10
+            arr[:, :, 1] = 20
+            arr[:, :, 2] = 200
+            return arr.tobytes(), 1920, 1080, 1
+
+        def send_input(self, cmd: dict):
+            sent.append(cmd)
+            return {"ok": True}
+
+    class _FakeGameConfig:
+        win_title = "绝区零"
+        win_title_other = ""
+        key_press_time = 0.02
+
+        def get_action_keys(self, _mode: str = "keyboard"):
+            return {}
+
+        def get_gamepad_action_keys(self):
+            return {}
+
+    ctrl = CloudZzzController(
+        cloud_client=_FakeCloudClient(),
+        game_config=_FakeGameConfig(),
+        standard_width=1920,
+        standard_height=1080,
+    )
+    rgb = ctrl.get_screenshot()
+    assert rgb.shape == (1080, 1920, 3)
+    # Must be RGB (R=200, G=20, B=10) matching GdiScreencapperBase
+    assert tuple(rgb[0, 0].tolist()) == (200, 20, 10)
+
+    from one_dragon.base.geometry.point import Point
+
+    assert ctrl.click(pos=Point(960, 540), press_time=0.0) is True
+    assert sent[0]["op"] == "mouse_click"
+    assert sent[0]["button"] == "left"
+    assert sent[0]["x"] == pytest.approx(0.5)
+    assert sent[0]["y"] == pytest.approx(0.5)
+    assert sent[0]["has_pos"] is True
+
+    sent.clear()
+    ctrl.btn_tap("space")
+    assert sent == [{"op": "key_press", "key": "Space", "hold_ms": 25}]
+
+    sent.clear()
+    ctrl.move_mouse_relative(15, -8)
+    assert sent == [{"op": "mouse_move_rel", "dx": 15.0, "dy": -8.0}]
+
+
+def test_headless_api_service_auth_and_endpoints(tmp_path: Path) -> None:
+    from plugins.headless_server.runtime import HeadlessRuntime
+    from plugins.headless_server.server import STATIC_INDEX_PATH, HeadlessApiService
+
+    rt = HeadlessRuntime(
+        repo_root=tmp_path,
+        data_dir=tmp_path / "userdata",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    svc = HeadlessApiService(rt, access_token="test-secret-token")
+
+    # Health is unauthenticated
+    st, body = svc.handle_json("GET", "/api/health")
+    assert st == 200
+    assert body["success"] is True
+    assert body["data"]["game_id"] == "zzz"
+    assert body["data"]["transport_mode"] == "native"
+
+    # Protected route requires token
+    st, body = svc.handle_json("GET", "/api/tasks")
+    assert st == 401
+    assert body["success"] is False
+
+    # Authorized GET /api/tasks
+    hdr = "Bearer test-secret-token"
+    st, body = svc.handle_json("GET", "/api/tasks", auth_header=hdr)
+    assert st == 200
+    assert body["success"] is True
+    assert any(t["id"] == "one_dragon" and t["name"] == "一条龙" for t in body["data"])
+
+    # GET & PUT Chinese task config
+    st, body = svc.handle_json("GET", "/api/tasks/coffee/config", auth_header=hdr)
+    assert st == 200
+    assert body["data"]["name"] == "咖啡店"
+    assert body["data"]["fields"][0]["label"] == "咖啡店传送点"
+
+    st, body = svc.handle_json(
+        "PUT",
+        "/api/tasks/coffee/config",
+        body={"run_charge_plan_afterwards": True},
+        auth_header=hdr,
+    )
+    assert st == 200
+    assert body["data"]["values"]["run_charge_plan_afterwards"] is True
+
+    # Settings update & read
+    st, body = svc.handle_json(
+        "PUT",
+        "/api/settings",
+        body={"cloud": {"app_version": "3.5.0", "fps": 30}},
+        auth_header=hdr,
+    )
+    assert st == 200
+    assert body["data"]["cloud"]["app_version"] == "3.5.0"
+    assert body["data"]["cloud"]["fps"] == 30
+
+    # Mocked QR start + PNG fetch
+    with mock.patch.object(
+        rt.cloud_client,
+        "start_qr_login",
+        return_value={
+            "account_tag": "default",
+            "ticket": "t1",
+            "url": "https://user.mihoyo.com/qr?t=1",
+            "status": "Created",
+            "stage": "qr_ready",
+            "logged_in": False,
+            "qrcode_available": True,
+        },
+    ):
+        st, body = svc.handle_json("POST", "/api/cloudgame/login/qrcode/start", body={}, auth_header=hdr)
+        assert st == 200
+        assert body["data"]["qr_available"] is True
+        assert body["data"]["qr_link"] == "https://user.mihoyo.com/qr?t=1"
+
+    # Chinese static Web Console exists
+    assert STATIC_INDEX_PATH.is_file()
+    html = STATIC_INDEX_PATH.read_text(encoding="utf-8")
+    assert "绝区零一条龙" in html
+    assert "任务配置" in html
+    assert "扫码登录" in html

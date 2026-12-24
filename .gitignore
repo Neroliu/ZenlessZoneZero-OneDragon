@@ -87,6 +87,10 @@ notice_cache/
 # 第三方插件目录
 plugins/*
 !plugins/README.md
+!plugins/headless_server/
+!plugins/headless_server/**
+plugins/headless_server/**/__pycache__/
+plugins/headless_server/**/*.pyc
 # 开发版插件目录只保留占位文件，里面的插件代码和仓库不入库
 !plugins/.dev/
 plugins/.dev/*
