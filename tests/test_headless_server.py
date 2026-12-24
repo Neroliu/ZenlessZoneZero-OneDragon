@@ -336,3 +336,26 @@ def test_headless_api_service_auth_and_endpoints(tmp_path: Path) -> None:
     assert "绝区零一条龙" in html
     assert "任务配置" in html
     assert "扫码登录" in html
+
+
+def test_main_headless_uses_rotating_file_handler(tmp_path: Path) -> None:
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    import main_headless
+
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    try:
+        root_logger.handlers.clear()
+        main_headless._configure_logging("INFO", logs_dir=tmp_path)
+        rotating = [h for h in root_logger.handlers if isinstance(h, RotatingFileHandler)]
+        assert len(rotating) == 1
+        assert rotating[0].maxBytes == 10 * 1024 * 1024
+        assert rotating[0].backupCount == 5
+        assert Path(rotating[0].baseFilename) == (tmp_path / "headless_server.log").resolve()
+    finally:
+        for h in list(root_logger.handlers):
+            if h not in orig_handlers:
+                h.close()
+        root_logger.handlers[:] = orig_handlers

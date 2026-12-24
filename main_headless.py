@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import signal
 import sys
@@ -30,7 +31,14 @@ def _configure_logging(level_name: str, logs_dir: Path | None = None) -> None:
     if logs_dir is not None:
         try:
             logs_dir.mkdir(parents=True, exist_ok=True)
-            handlers.append(logging.FileHandler(logs_dir / "headless_server.log", encoding="utf-8"))
+            handlers.append(
+                RotatingFileHandler(
+                    logs_dir / "headless_server.log",
+                    maxBytes=10 * 1024 * 1024,
+                    backupCount=5,
+                    encoding="utf-8",
+                )
+            )
         except Exception:
             pass
     logging.basicConfig(
