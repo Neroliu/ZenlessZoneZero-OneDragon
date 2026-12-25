@@ -681,6 +681,26 @@ class ZzzTaskCatalog:
                 pass
             raise
 
+    def ensure_default_charge_plan_exists(self) -> Path:
+        """Ensure charge_plan.yml exists and has a non-missing plan_list so OneDragon never sees []."""
+        with self._lock:
+            p = self._app_yml_path("charge_plan")
+            doc = self._read_yaml(p)
+            changed = False
+            if "plan_list" not in doc:
+                default_plans = next(
+                    (copy.deepcopy(f["default"]) for f in TASK_FIELD_DEFS.get("charge_plan", []) if f["key"] == "plan_list"),
+                    [],
+                )
+                doc["plan_list"] = default_plans
+                changed = True
+            if "loop" not in doc:
+                doc["loop"] = True
+                changed = True
+            if changed or not p.is_file():
+                self._write_yaml(p, doc)
+            return p
+
     def ensure_default_group_exists(self) -> Path:
         with self._lock:
             if not self.group_yml_path.is_file():
@@ -689,6 +709,7 @@ class ZzzTaskCatalog:
                     for app_id, _label, default_enabled, _desc in ONE_DRAGON_SUBAPPS
                 ]
                 self._write_yaml(self.group_yml_path, {"app_list": default_list})
+            self.ensure_default_charge_plan_exists()
             return self.group_yml_path
 
     def _get_group_enable_map(self) -> dict[str, bool]:
@@ -841,6 +862,7 @@ class ZzzTaskCatalog:
                         doc[key] = new_val
                         self._write_yaml(path, doc)
                         migrated += 1
+            self.ensure_default_charge_plan_exists()
         return migrated
 
     def _read_field_value(self, fdef: dict[str, Any], enables: dict[str, bool]) -> Any:
@@ -942,6 +964,12 @@ class ZzzTaskCatalog:
             for app_id, patch in app_updates.items():
                 p = self._app_yml_path(app_id)
                 doc = self._read_yaml(p)
+                if app_id == "charge_plan" and "plan_list" not in doc and "plan_list" not in patch:
+                    default_plans = next(
+                        (copy.deepcopy(f["default"]) for f in TASK_FIELD_DEFS.get("charge_plan", []) if f["key"] == "plan_list"),
+                        [],
+                    )
+                    doc["plan_list"] = default_plans
                 doc.update(patch)
                 self._write_yaml(p, doc)
 

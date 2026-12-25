@@ -717,3 +717,84 @@ def test_queue_status_and_screenshot_notice_while_queuing(tmp_path: Path) -> Non
     assert cc.format_queue_message() == ""
 
 
+def test_charge_plan_default_plan_list_seeded_and_battery_h264_fallback(tmp_path: Path) -> None:
+    """Verify charge_plan.yml always gets a default plan_list on partial updates and H.264 battery OCR fallback works."""
+    import sys as _sys
+    from types import SimpleNamespace
+    import numpy as np
+    import yaml
+
+    from plugins.headless_server.runtime import install_cloud_vision_hooks
+    from plugins.headless_server.task_catalog import ZzzTaskCatalog
+
+    # 1. Partial update to charge_plan (e.g. toggling double_reward without touching plan_list)
+    #    must still seed default plan_list into charge_plan.yml so OneDragon never gets empty plan_list!
+    cat = ZzzTaskCatalog(tmp_path)
+    cat.update_task_config("charge_plan", {"double_reward": True})
+    yml_path = tmp_path / "config" / "01" / "one_dragon" / "charge_plan.yml"
+    assert yml_path.is_file()
+    doc = yaml.safe_load(yml_path.read_text(encoding="utf-8"))
+    assert doc["double_reward"] is True
+    assert isinstance(doc.get("plan_list"), list) and len(doc["plan_list"]) >= 1
+    assert doc["plan_list"][0]["category_name"] == "实战模拟室"
+
+    # Also ensure_default_group_exists creates charge_plan.yml with loop=True and non-empty plan_list
+    cat2 = ZzzTaskCatalog(tmp_path / "fresh")
+    cat2.ensure_default_group_exists()
+    doc2 = yaml.safe_load((tmp_path / "fresh" / "config" / "01" / "one_dragon" / "charge_plan.yml").read_text(encoding="utf-8"))
+    assert doc2["loop"] is True
+    assert isinstance(doc2.get("plan_list"), list) and len(doc2["plan_list"]) >= 1
+
+    # 2. Cloud H.264 battery OCR fallback recovers (240, 1200, 5) when upstream '电量检测' returns empty
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in _sys.path:
+        _sys.path.insert(0, src_dir)
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    # Paint H.264 near-white text pixels (RGB=(254, 255, 254), HSV=(60, 1, 255)) inside 以太电池 crop [1220:1770, 35:110]
+    # Note: upstream 电量检测.yml HSV(160±20, 0±10, 255±100) completely wipes H=60 to black!
+    img[50:90, 1360:1430] = (254, 255, 254)
+
+    class _FakeMatch:
+        def __init__(self, x: float, w: float = 40.0) -> None:
+            self.x = x
+            self.w = w
+
+    seen_filtered_nonzero: list[int] = []
+
+    class _FakeOcr:
+        def run_ocr(self, crop: np.ndarray) -> dict:
+            nz = int(np.count_nonzero(crop))
+            seen_filtered_nonzero.append(nz)
+            if nz > 0:
+                return {
+                    "240/240": [_FakeMatch(153.0)],
+                    "1200": [_FakeMatch(328.0)],
+                    "5": [_FakeMatch(465.0)],
+                }
+            return {}
+
+    class _FakeCvService:
+        def run_pipeline(self, name: str, image: np.ndarray, *a, **kw):
+            _ = (name, image, a, kw)
+            return SimpleNamespace(ocr_result={})
+
+    fake_ctx = SimpleNamespace(
+        cv_service=_FakeCvService(),
+        screen_loader=SimpleNamespace(
+            get_area=lambda s, a: SimpleNamespace(rect=SimpleNamespace(x1=1220, y1=35, x2=1770, y2=110))
+        ),
+        ocr=_FakeOcr(),
+        controller=None,
+    )
+
+    assert install_cloud_vision_hooks(fake_ctx) is True
+    assert install_cloud_vision_hooks(fake_ctx) is False  # idempotent
+    res = fake_ctx.cv_service.run_pipeline("电量检测", img)
+    assert seen_filtered_nonzero and seen_filtered_nonzero[0] > 0
+    from plugins.headless_server.runtime import _parse_battery_charge_ocr_dict
+
+    assert _parse_battery_charge_ocr_dict(res.ocr_result) == (240, 1200, 5)
+
+
+

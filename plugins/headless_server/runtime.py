@@ -21,6 +21,148 @@ from plugins.headless_server.task_catalog import ZzzTaskCatalog
 logger = logging.getLogger("headless_server.runtime")
 
 
+def _parse_battery_charge_ocr_dict(ocr_result: dict[str, Any] | None) -> tuple[int, int, int]:
+    """Mirror ChargePlanApp._parse_battery_charge_ocr without importing heavy OneDragon modules."""
+    import re
+
+    field_centers = (173.0, 348.0, 485.0)
+    items: list[tuple[float, int]] = []
+    for text, match_list in (ocr_result or {}).items():
+        if not match_list:
+            continue
+        left = str(text).split("/", 1)[0]
+        m = re.search(r"\d+", left)
+        if not m:
+            continue
+        val = int(m.group(0))
+        for match in match_list:
+            mx = float(getattr(match, "x", 0.0))
+            mw = float(getattr(match, "w", 0.0))
+            items.append((mx + mw / 2.0, val))
+
+    slots: list[tuple[float, int] | None] = [None, None, None]
+    for x_center, val in items:
+        idx = min(range(3), key=lambda i: abs(x_center - field_centers[i]))
+        cur = slots[idx]
+        if cur is None or abs(x_center - field_centers[idx]) < abs(cur[0] - field_centers[idx]):
+            slots[idx] = (x_center, val)
+    return (
+        slots[0][1] if slots[0] is not None else 0,
+        slots[1][1] if slots[1] is not None else 0,
+        slots[2][1] if slots[2] is not None else 0,
+    )
+
+
+def _fallback_battery_charge_ocr(
+    ctx: Any,
+    image: Any,
+    *,
+    parse_fn: Any = _parse_battery_charge_ocr_dict,
+    retry_screenshot: bool = True,
+) -> tuple[dict[str, Any], tuple[int, int, int]]:
+    """Cloud H.264-safe OCR fallback for OneDragon's '电量检测' pipeline.
+
+    Upstream '电量检测.yml' filters HSV (160±20, 0±10, 255±100), which only passes
+    lossless R==G==B pure white (H=0) and erases H.264 near-white text pixels whose
+    ±1 chroma quantization shifts Hue into 1..139. Using an achromatic (Hue-agnostic)
+    bright-text mask (S<=40, V>=150) plus raw-crop fallback recovers the real numbers.
+    """
+    import cv2
+    import numpy as np
+
+    area = ctx.screen_loader.get_area("快捷手册", "以太电池")
+    rect = area.rect
+    x1, y1, x2, y2 = int(rect.x1), int(rect.y1), int(rect.x2), int(rect.y2)
+
+    def _try_image(img: Any) -> tuple[dict[str, Any], tuple[int, int, int]]:
+        if img is None or not hasattr(img, "shape") or len(img.shape) < 3:
+            return {}, (0, 0, 0)
+        h, w = int(img.shape[0]), int(img.shape[1])
+        cx1, cy1 = max(0, min(w, x1)), max(0, min(h, y1))
+        cx2, cy2 = max(cx1, min(w, x2)), max(cy1, min(h, y2))
+        crop = img[cy1:cy2, cx1:cx2]
+        if crop.size == 0:
+            return {}, (0, 0, 0)
+
+        # 1. Hue-agnostic bright achromatic text filter (S <= 40, V >= 150)
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        mask = cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8), np.array([179, 40, 255], dtype=np.uint8))
+        filtered = cv2.bitwise_and(crop, crop, mask=mask)
+        ocr_res = ctx.ocr.run_ocr(filtered) or {}
+        parsed = parse_fn(ocr_res)
+        if any(parsed):
+            return ocr_res, parsed
+
+        # 2. Direct OCR on raw RGB crop (handles dimmer/tinted overlay text)
+        raw_res = ctx.ocr.run_ocr(crop) or {}
+        parsed_raw = parse_fn(raw_res)
+        if any(parsed_raw):
+            return raw_res, parsed_raw
+        return ocr_res or raw_res, (0, 0, 0)
+
+    ocr_res, parsed = _try_image(image)
+    if any(parsed) or not retry_screenshot:
+        return ocr_res, parsed
+
+    # 3. Single fresh-frame retry in case UI was still fading in after switching to 快捷手册-训练
+    ctrl = getattr(ctx, "controller", None)
+    if ctrl is not None:
+        time.sleep(0.35)
+        fresh = None
+        if hasattr(ctrl, "get_screenshot"):
+            fresh = ctrl.get_screenshot()
+        elif hasattr(ctrl, "screenshot"):
+            _, fresh = ctrl.screenshot()
+        if fresh is not None:
+            ocr_res2, parsed2 = _try_image(fresh)
+            if any(parsed2):
+                return ocr_res2, parsed2
+
+    return ocr_res, (0, 0, 0)
+
+
+def install_cloud_vision_hooks(ctx: Any) -> bool:
+    """Wrap ctx.cv_service.run_pipeline with cloud H.264-safe fallbacks (zero invasion on src/)."""
+    cv_service = getattr(ctx, "cv_service", None)
+    if cv_service is None or getattr(cv_service, "_cloud_vision_hooked", False):
+        return False
+
+    orig_run_pipeline = cv_service.run_pipeline
+
+    def _cloud_run_pipeline(
+        pipeline_name: str,
+        image: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        res = orig_run_pipeline(pipeline_name, image, *args, **kwargs)
+        if pipeline_name == "电量检测" and res is not None:
+            try:
+                parsed = _parse_battery_charge_ocr_dict(getattr(res, "ocr_result", None))
+                if not any(parsed):
+                    fb_ocr, fb_parsed = _fallback_battery_charge_ocr(
+                        ctx,
+                        image,
+                        parse_fn=_parse_battery_charge_ocr_dict,
+                        retry_screenshot=True,
+                    )
+                    if any(fb_parsed):
+                        res.ocr_result = fb_ocr
+                        logger.info(
+                            "云端 H.264 电量检测兜底识别成功: 电量=%d 储蓄=%d 以太电池=%d",
+                            fb_parsed[0],
+                            fb_parsed[1],
+                            fb_parsed[2],
+                        )
+            except Exception as exc:
+                logger.warning("电量检测云端兜底失败: %s", exc)
+        return res
+
+    cv_service.run_pipeline = _cloud_run_pipeline
+    cv_service._cloud_vision_hooked = True
+    return True
+
+
 class LogRingHandler(logging.Handler):
     """Captures server & OneDragon logs into an in-memory ring buffer with SSE pub/sub."""
 
@@ -437,6 +579,7 @@ class HeadlessRuntime:
         )
         ctx.controller = cloud_ctrl
         ctx.init_for_application()
+        install_cloud_vision_hooks(ctx)
         return ctx
 
     def _ensure_entered_game(
