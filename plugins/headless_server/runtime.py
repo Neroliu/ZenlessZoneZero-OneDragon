@@ -558,6 +558,20 @@ class HeadlessRuntime:
 
     def _create_cloud_context(self) -> Any:
         self.task_catalog.migrate_legacy_configs()
+        try:
+            cp_cfg = self.task_catalog.get_task_config("charge_plan").get("values", {})
+            cp_plans = cp_cfg.get("plan_list") or []
+            first_plan = cp_plans[0] if cp_plans and isinstance(cp_plans[0], dict) else {}
+            logger.info(
+                "ZZZ charge_plan 已就绪: loop=%s plans=%d first=%s/%s/%s",
+                cp_cfg.get("loop"),
+                len(cp_plans),
+                first_plan.get("category_name", "-"),
+                first_plan.get("mission_type_name", "-"),
+                first_plan.get("mission_name", "-"),
+            )
+        except Exception:
+            pass
         install_linux_compat()
         src_dir = str(self.repo_root / "src")
         if src_dir not in sys.path:

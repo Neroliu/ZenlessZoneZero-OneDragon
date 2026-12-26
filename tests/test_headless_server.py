@@ -745,6 +745,30 @@ def test_charge_plan_default_plan_list_seeded_and_battery_h264_fallback(tmp_path
     assert doc2["loop"] is True
     assert isinstance(doc2.get("plan_list"), list) and len(doc2["plan_list"]) >= 1
 
+    # 1b. Pre-existing charge_plan.yml with empty plan_list: [] (e.g. saved before default seeding)
+    #     must be auto-healed by ensure_default_charge_plan_exists() and must NOT be wiped by PUT {"plan_list": []}!
+    cat3 = ZzzTaskCatalog(tmp_path / "empty_existing")
+    yml3 = tmp_path / "empty_existing" / "config" / "01" / "one_dragon" / "charge_plan.yml"
+    yml3.parent.mkdir(parents=True, exist_ok=True)
+    yml3.write_text(yaml.safe_dump({"loop": True, "plan_list": []}, allow_unicode=True), encoding="utf-8")
+    cat3.migrate_legacy_configs()
+    doc3 = yaml.safe_load(yml3.read_text(encoding="utf-8"))
+    assert isinstance(doc3.get("plan_list"), list) and len(doc3["plan_list"]) >= 1
+
+    # Explicit custom non-empty plan_list is preserved (and plan_times <= 0 sanitized to 1)
+    custom_plan = [{"tab_name": "训练", "category_name": "区域巡防", "mission_type_name": "铁律与狂徒", "plan_times": 0}]
+    cat3.update_task_config("charge_plan", {"plan_list": custom_plan})
+    doc3b = yaml.safe_load(yml3.read_text(encoding="utf-8"))
+    assert len(doc3b["plan_list"]) == 1
+    assert doc3b["plan_list"][0]["category_name"] == "区域巡防"
+    assert doc3b["plan_list"][0]["plan_times"] == 1
+
+    # Subsequent PUT with empty plan_list: [] (e.g. stale CloudGameManager override) must keep existing valid plan_list
+    cat3.update_task_config("charge_plan", {"plan_list": []})
+    doc3c = yaml.safe_load(yml3.read_text(encoding="utf-8"))
+    assert len(doc3c["plan_list"]) == 1
+    assert doc3c["plan_list"][0]["category_name"] == "区域巡防"
+
     # 2. Cloud H.264 battery OCR fallback recovers (240, 1200, 5) when upstream '电量检测' returns empty
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     if src_dir not in _sys.path:

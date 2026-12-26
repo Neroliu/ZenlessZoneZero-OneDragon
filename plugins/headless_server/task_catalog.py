@@ -681,18 +681,42 @@ class ZzzTaskCatalog:
                 pass
             raise
 
+    @classmethod
+    def _default_charge_plan_list(cls) -> list[dict[str, Any]]:
+        return next(
+            (copy.deepcopy(f["default"]) for f in TASK_FIELD_DEFS.get("charge_plan", []) if f["key"] == "plan_list"),
+            [],
+        )
+
+    @classmethod
+    def _sanitize_charge_plan_list(cls, raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            entry = copy.deepcopy(item)
+            try:
+                pt = int(entry.get("plan_times", 1))
+            except (TypeError, ValueError):
+                pt = 1
+            entry["plan_times"] = max(1, pt)
+            cleaned.append(entry)
+        return cleaned
+
     def ensure_default_charge_plan_exists(self) -> Path:
-        """Ensure charge_plan.yml exists and has a non-missing plan_list so OneDragon never sees []."""
+        """Ensure charge_plan.yml exists and has a non-empty runnable plan_list so OneDragon never sees []."""
         with self._lock:
             p = self._app_yml_path("charge_plan")
             doc = self._read_yaml(p)
             changed = False
-            if "plan_list" not in doc:
-                default_plans = next(
-                    (copy.deepcopy(f["default"]) for f in TASK_FIELD_DEFS.get("charge_plan", []) if f["key"] == "plan_list"),
-                    [],
-                )
-                doc["plan_list"] = default_plans
+            sanitized = self._sanitize_charge_plan_list(doc.get("plan_list"))
+            if not sanitized:
+                doc["plan_list"] = self._default_charge_plan_list()
+                changed = True
+            elif sanitized != doc.get("plan_list"):
+                doc["plan_list"] = sanitized
                 changed = True
             if "loop" not in doc:
                 doc["loop"] = True
@@ -964,12 +988,19 @@ class ZzzTaskCatalog:
             for app_id, patch in app_updates.items():
                 p = self._app_yml_path(app_id)
                 doc = self._read_yaml(p)
-                if app_id == "charge_plan" and "plan_list" not in doc and "plan_list" not in patch:
-                    default_plans = next(
-                        (copy.deepcopy(f["default"]) for f in TASK_FIELD_DEFS.get("charge_plan", []) if f["key"] == "plan_list"),
-                        [],
-                    )
-                    doc["plan_list"] = default_plans
+                if app_id == "charge_plan":
+                    existing_valid = self._sanitize_charge_plan_list(doc.get("plan_list"))
+                    if "plan_list" in patch:
+                        incoming_valid = self._sanitize_charge_plan_list(patch["plan_list"])
+                        patch["plan_list"] = (
+                            incoming_valid
+                            if incoming_valid
+                            else (existing_valid or self._default_charge_plan_list())
+                        )
+                    elif not existing_valid:
+                        doc["plan_list"] = self._default_charge_plan_list()
+                    if "loop" not in doc and "loop" not in patch:
+                        doc["loop"] = True
                 doc.update(patch)
                 self._write_yaml(p, doc)
 
