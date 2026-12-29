@@ -821,4 +821,44 @@ def test_charge_plan_default_plan_list_seeded_and_battery_h264_fallback(tmp_path
     assert _parse_battery_charge_ocr_dict(res.ocr_result) == (240, 1200, 5)
 
 
+def test_compendium_tab_color_range_widened_for_cloud_h264() -> None:
+    """install_cloud_vision_hooks widens compendium selected-TAB yellow color_range in memory without touching assets/."""
+    from types import SimpleNamespace
+    from plugins.headless_server.runtime import (
+        HeadlessRuntime,
+        _CLOUD_COMPENDIUM_YELLOW_RANGE,
+        _widen_compendium_tab_color_ranges,
+        install_cloud_vision_hooks,
+    )
+
+    tab_train = SimpleNamespace(area_name="TAB-训练", id_mark=True, color_range=[[200, 160, 0], [255, 210, 60]])
+    tab_daily_other = SimpleNamespace(area_name="TAB-日常", id_mark=False, color_range=None)
+    tab_daily_mark = SimpleNamespace(area_name="TAB-日常", id_mark=True, color_range=[[200, 160, 0], [255, 210, 60]])
+    other_screen_area = SimpleNamespace(area_name="其他", id_mark=True, color_range=[[10, 10, 10], [20, 20, 20]])
+
+    fake_ctx = SimpleNamespace(
+        cv_service=SimpleNamespace(run_pipeline=lambda name, img, *a, **kw: SimpleNamespace(ocr_result={})),
+        screen_loader=SimpleNamespace(
+            screen_info_map={
+                "快捷手册-训练": SimpleNamespace(area_list=[tab_train, tab_daily_other]),
+                "快捷手册-日常": SimpleNamespace(area_list=[tab_daily_mark]),
+                "大世界-普通": SimpleNamespace(area_list=[other_screen_area]),
+            }
+        ),
+    )
+
+    assert _widen_compendium_tab_color_ranges(fake_ctx) == 2
+    assert tab_train.color_range == _CLOUD_COMPENDIUM_YELLOW_RANGE
+    assert tab_daily_mark.color_range == _CLOUD_COMPENDIUM_YELLOW_RANGE
+    assert tab_daily_other.color_range is None
+    assert other_screen_area.color_range == [[10, 10, 10], [20, 20, 20]]
+
+    # Also verified when called via install_cloud_vision_hooks and _trim_process_memory runs cleanly
+    tab_train.color_range = [[200, 160, 0], [255, 210, 60]]
+    assert install_cloud_vision_hooks(fake_ctx) is True
+    assert tab_train.color_range == _CLOUD_COMPENDIUM_YELLOW_RANGE
+    HeadlessRuntime._trim_process_memory()
+
+
+
 

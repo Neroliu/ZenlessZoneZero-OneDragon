@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import collections
+import ctypes
+import gc
 import logging
 import os
 import sys
@@ -121,8 +123,61 @@ def _fallback_battery_charge_ocr(
     return ocr_res, (0, 0, 0)
 
 
+_COMPENDIUM_TAB_SCREENS = frozenset({
+    "快捷手册-训练",
+    "快捷手册-日常",
+    "快捷手册-目标",
+    "快捷手册-作战",
+    "快捷手册-战术",
+})
+_CLOUD_COMPENDIUM_YELLOW_RANGE: list[list[int]] = [[185, 145, 0], [255, 255, 85]]
+
+
+def _widen_compendium_tab_color_ranges(ctx: Any) -> int:
+    """Widen compendium selected-TAB yellow color_range in memory for Cloud H.264/BT.709 streams.
+
+    Upstream ``compendium_*.yml`` caps the green channel at 210 (``[200,160,0]..[255,210,60]``),
+    which misses ZZZ's brighter yellow selected/hovered TAB highlight (median G≈224 on cloud
+    streams) and causes ``ChargePlanApp`` to fail with ``未能识别当前画面`` right after clicking
+    ``TAB-训练``. Mutating only the in-memory ``ScreenArea`` objects keeps ``src/`` and ``assets/``
+    100% untouched.
+    """
+    screen_loader = getattr(ctx, "screen_loader", None)
+    if screen_loader is None:
+        return 0
+    screen_map = getattr(screen_loader, "screen_info_map", None) or {}
+    patched = 0
+    for sname in _COMPENDIUM_TAB_SCREENS:
+        info = screen_map.get(sname)
+        if info is None:
+            continue
+        for area in getattr(info, "area_list", ()) or ():
+            if not getattr(area, "id_mark", False):
+                continue
+            cr = getattr(area, "color_range", None)
+            if (
+                isinstance(cr, (list, tuple))
+                and len(cr) == 2
+                and len(cr[0]) == 3
+                and len(cr[1]) == 3
+            ):
+                area.color_range = [
+                    list(_CLOUD_COMPENDIUM_YELLOW_RANGE[0]),
+                    list(_CLOUD_COMPENDIUM_YELLOW_RANGE[1]),
+                ]
+                patched += 1
+    if patched:
+        logger.info(
+            "云端快捷手册 TAB 黄色识别范围已放宽 (%d 个画面, color_range=%s)",
+            patched,
+            _CLOUD_COMPENDIUM_YELLOW_RANGE,
+        )
+    return patched
+
+
 def install_cloud_vision_hooks(ctx: Any) -> bool:
-    """Wrap ctx.cv_service.run_pipeline with cloud H.264-safe fallbacks (zero invasion on src/)."""
+    """Wrap ctx.cv_service.run_pipeline and widen compendium TAB color_range (zero invasion on src/)."""
+    _widen_compendium_tab_color_ranges(ctx)
     cv_service = getattr(ctx, "cv_service", None)
     if cv_service is None or getattr(cv_service, "_cloud_vision_hooked", False):
         return False
@@ -450,6 +505,20 @@ class HeadlessRuntime:
             pass
         return self.get_task_status()
 
+    @staticmethod
+    def _trim_process_memory() -> None:
+        """Run Python GC and glibc malloc_trim to return freed ONNX/OCR/OpenCV pages to OS."""
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                libc.malloc_trim(0)
+            except Exception:
+                pass
+
     def _run_worker(
         self,
         run_id: str,
@@ -534,11 +603,13 @@ class HeadlessRuntime:
                     ctx.after_app_shutdown()
                 except Exception:
                     pass
+                ctx = None
             if exit_after or final_status != "completed":
                 try:
                     self.cloud_client.stop_stream()
                 except Exception:
                     pass
+            self._trim_process_memory()
             # Refresh wallet quota after run
             quota = self.cloud_client.fetch_wallet_quota(account_tag)
             exit_code = 0 if final_status == "completed" else 1
