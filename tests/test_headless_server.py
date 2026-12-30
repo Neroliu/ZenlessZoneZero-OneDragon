@@ -860,5 +860,61 @@ def test_compendium_tab_color_range_widened_for_cloud_h264() -> None:
     HeadlessRuntime._trim_process_memory()
 
 
+def test_battery_ocr_fallback_triggers_when_primary_charge_zero_but_backup_nonzero() -> None:
+    """When upstream '电量检测' returns partial (0, 2, 0) (e.g. colored overcapped 300/240 wiped by HSV S<=10),
+    cloud fallback MUST still run, escalate past achromatic S<=40 to V-only / raw RGB crop, and recover (300, 2, 0)."""
+    from types import SimpleNamespace
+    import numpy as np
+    from plugins.headless_server.runtime import _parse_battery_charge_ocr_dict, install_cloud_vision_hooks
+
+    class _FakeMatch:
+        def __init__(self, x: float, w: float = 40.0) -> None:
+            self.x = x
+            self.w = w
+
+    # Paint colored bright-green/cyan overcapped battery digits (RGB=(60, 240, 180), S≈191 > 40, V=240)
+    # in slot 0 (x=1360..1430) and white backup digit (RGB=(255, 255, 255)) in slot 1 (x=1550..1580).
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    img[50:90, 1360:1430] = (60, 240, 180)
+    img[50:90, 1550:1580] = (255, 255, 255)
+
+    ocr_calls: list[tuple[int, int]] = []
+
+    class _FakeOcr:
+        def run_ocr(self, crop: np.ndarray) -> dict:
+            slot0_nz = int(np.count_nonzero(crop[:, 140:210]))
+            slot1_nz = int(np.count_nonzero(crop[:, 330:360]))
+            ocr_calls.append((slot0_nz, slot1_nz))
+            out: dict = {}
+            if slot0_nz > 0:
+                out["300/240"] = [_FakeMatch(153.0)]
+            if slot1_nz > 0:
+                out["2"] = [_FakeMatch(328.0)]
+            return out
+
+    # Upstream pipeline returns ONLY slot 1 ("2") -> parsed = (0, 2, 0)
+    class _FakeCvService:
+        def run_pipeline(self, name: str, image: np.ndarray, *a, **kw):
+            _ = (name, image, a, kw)
+            return SimpleNamespace(ocr_result={"2": [_FakeMatch(328.0)]})
+
+    fake_ctx = SimpleNamespace(
+        cv_service=_FakeCvService(),
+        screen_loader=SimpleNamespace(
+            get_area=lambda s, a: SimpleNamespace(rect=SimpleNamespace(x1=1220, y1=35, x2=1770, y2=110))
+        ),
+        ocr=_FakeOcr(),
+        controller=None,
+    )
+
+    assert install_cloud_vision_hooks(fake_ctx) is True
+    res = fake_ctx.cv_service.run_pipeline("电量检测", img)
+    # Pass 1 (achromatic S<=40) erases saturated slot 0 -> (0, 2, 0); Pass 2 (V>=145) preserves slot 0 -> (300, 2, 0)!
+    assert len(ocr_calls) == 2
+    assert ocr_calls[0][0] == 0 and ocr_calls[0][1] > 0
+    assert ocr_calls[1][0] > 0 and ocr_calls[1][1] > 0
+    assert _parse_battery_charge_ocr_dict(res.ocr_result) == (300, 2, 0)
+
+
 
 

@@ -55,6 +55,11 @@ def _parse_battery_charge_ocr_dict(ocr_result: dict[str, Any] | None) -> tuple[i
     )
 
 
+def _battery_parse_rank(parsed: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Rank battery OCR parses: non-zero primary charge first, then non-zero slot count, then primary value."""
+    return (1 if parsed[0] > 0 else 0, sum(1 for v in parsed if v > 0), parsed[0])
+
+
 def _fallback_battery_charge_ocr(
     ctx: Any,
     image: Any,
@@ -64,10 +69,12 @@ def _fallback_battery_charge_ocr(
 ) -> tuple[dict[str, Any], tuple[int, int, int]]:
     """Cloud H.264-safe OCR fallback for OneDragon's '电量检测' pipeline.
 
-    Upstream '电量检测.yml' filters HSV (160±20, 0±10, 255±100), which only passes
-    lossless R==G==B pure white (H=0) and erases H.264 near-white text pixels whose
-    ±1 chroma quantization shifts Hue into 1..139. Using an achromatic (Hue-agnostic)
-    bright-text mask (S<=40, V>=150) plus raw-crop fallback recovers the real numbers.
+    Upstream '电量检测.yml' filters HSV (160±20, 0±10, 255±100), which drops H.264
+    near-white pixels (chroma shift) AND colored/overcapped primary battery text
+    (e.g. 300/240 right after drinking coffee), sometimes leaving only slot 1
+    ('储蓄电量') visible as (0, 2, 0). Always escalate through achromatic bright mask,
+    V-only bright mask (preserving colored digits), raw RGB crop, and one fresh-frame
+    retry until primary battery charge (slot 0) > 0.
     """
     import cv2
     import numpy as np
@@ -86,27 +93,38 @@ def _fallback_battery_charge_ocr(
         if crop.size == 0:
             return {}, (0, 0, 0)
 
-        # 1. Hue-agnostic bright achromatic text filter (S <= 40, V >= 150)
         hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-        mask = cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8), np.array([179, 40, 255], dtype=np.uint8))
-        filtered = cv2.bitwise_and(crop, crop, mask=mask)
-        ocr_res = ctx.ocr.run_ocr(filtered) or {}
-        parsed = parse_fn(ocr_res)
-        if any(parsed):
-            return ocr_res, parsed
 
-        # 2. Direct OCR on raw RGB crop (handles dimmer/tinted overlay text)
-        raw_res = ctx.ocr.run_ocr(crop) or {}
-        parsed_raw = parse_fn(raw_res)
-        if any(parsed_raw):
-            return raw_res, parsed_raw
-        return ocr_res or raw_res, (0, 0, 0)
+        # 1. Hue-agnostic bright achromatic text filter (S <= 40, V >= 150)
+        achro_mask = cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8), np.array([179, 40, 255], dtype=np.uint8))
+        achro_crop = cv2.bitwise_and(crop, crop, mask=achro_mask)
+        best_ocr: dict[str, Any] = ctx.ocr.run_ocr(achro_crop) or {}
+        best_parsed: tuple[int, int, int] = parse_fn(best_ocr)
+        if best_parsed[0] > 0:
+            return best_ocr, best_parsed
 
-    ocr_res, parsed = _try_image(image)
-    if any(parsed) or not retry_screenshot:
-        return ocr_res, parsed
+        # 2. Brightness-only mask (V >= 145, any saturation): preserves colored/overcapped battery text (e.g. 300/240)
+        val_mask = cv2.inRange(hsv, np.array([0, 0, 145], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
+        val_crop = cv2.bitwise_and(crop, crop, mask=val_mask)
+        val_ocr = ctx.ocr.run_ocr(val_crop) or {}
+        val_parsed = parse_fn(val_ocr)
+        if _battery_parse_rank(val_parsed) > _battery_parse_rank(best_parsed):
+            best_ocr, best_parsed = val_ocr, val_parsed
+        if best_parsed[0] > 0:
+            return best_ocr, best_parsed
 
-    # 3. Single fresh-frame retry in case UI was still fading in after switching to 快捷手册-训练
+        # 3. Direct OCR on raw RGB crop (handles dimmer/tinted overlay text)
+        raw_ocr = ctx.ocr.run_ocr(crop) or {}
+        raw_parsed = parse_fn(raw_ocr)
+        if _battery_parse_rank(raw_parsed) > _battery_parse_rank(best_parsed):
+            best_ocr, best_parsed = raw_ocr, raw_parsed
+        return best_ocr or raw_ocr, best_parsed
+
+    best_ocr, best_parsed = _try_image(image)
+    if best_parsed[0] > 0 or not retry_screenshot:
+        return best_ocr, best_parsed
+
+    # 4. Single fresh-frame retry in case UI was still fading in after switching to 快捷手册-训练
     ctrl = getattr(ctx, "controller", None)
     if ctrl is not None:
         time.sleep(0.35)
@@ -117,10 +135,10 @@ def _fallback_battery_charge_ocr(
             _, fresh = ctrl.screenshot()
         if fresh is not None:
             ocr_res2, parsed2 = _try_image(fresh)
-            if any(parsed2):
+            if _battery_parse_rank(parsed2) > _battery_parse_rank(best_parsed):
                 return ocr_res2, parsed2
 
-    return ocr_res, (0, 0, 0)
+    return best_ocr, best_parsed
 
 
 _COMPENDIUM_TAB_SCREENS = frozenset({
@@ -193,21 +211,32 @@ def install_cloud_vision_hooks(ctx: Any) -> bool:
         res = orig_run_pipeline(pipeline_name, image, *args, **kwargs)
         if pipeline_name == "电量检测" and res is not None:
             try:
-                parsed = _parse_battery_charge_ocr_dict(getattr(res, "ocr_result", None))
-                if not any(parsed):
+                raw_orig_ocr = getattr(res, "ocr_result", None)
+                parsed = _parse_battery_charge_ocr_dict(raw_orig_ocr)
+                if parsed[0] <= 0:
                     fb_ocr, fb_parsed = _fallback_battery_charge_ocr(
                         ctx,
                         image,
                         parse_fn=_parse_battery_charge_ocr_dict,
                         retry_screenshot=True,
                     )
-                    if any(fb_parsed):
+                    if _battery_parse_rank(fb_parsed) > _battery_parse_rank(parsed):
                         res.ocr_result = fb_ocr
                         logger.info(
-                            "云端 H.264 电量检测兜底识别成功: 电量=%d 储蓄=%d 以太电池=%d",
+                            "云端 H.264 电量检测兜底识别成功: %s -> 电量=%d 储蓄=%d 以太电池=%d (ocr=%s)",
+                            parsed,
                             fb_parsed[0],
                             fb_parsed[1],
                             fb_parsed[2],
+                            list((fb_ocr or {}).keys()),
+                        )
+                    else:
+                        logger.info(
+                            "云端 H.264 电量检测兜底后主电量仍为0: orig=%s orig_ocr=%s fb=%s fb_ocr=%s",
+                            parsed,
+                            list((raw_orig_ocr or {}).keys()),
+                            fb_parsed,
+                            list((fb_ocr or {}).keys()),
                         )
             except Exception as exc:
                 logger.warning("电量检测云端兜底失败: %s", exc)
